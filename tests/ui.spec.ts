@@ -128,3 +128,30 @@ test('storage accepts saved silence, malformed preferences and blocked writes', 
   });
   expect(volumes).toEqual([0, 0.65, 0.25]);
 });
+
+test('both embedded lyric rows fit and scroll by a full line @mobile', async ({ page }) => {
+  await mount(page);
+  const rows = await page.evaluate(() => {
+    window.player.destroy();
+    const p = new window.APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      lrcType: 1,
+      audio: [
+        { name: 'Lyrics', url: '/test.wav', lrc: '[00:00]Opening\n[00:01]playing\n[00:02]gypsy' },
+      ],
+    });
+    p.lrc!.container.style.transition = 'none';
+    p.lrc!.update(1.5);
+    const viewport = p.template.lrcWrap.getBoundingClientRect();
+    const current = p.lrc!.container.children[1]!.getBoundingClientRect();
+    const next = p.lrc!.container.children[2]!.getBoundingClientRect();
+    return {
+      top: current.top - viewport.top,
+      spare: viewport.bottom - next.bottom,
+      height: next.height,
+    };
+  });
+  expect(Math.abs(rows.top)).toBeLessThan(1);
+  expect(rows.spare).toBeGreaterThanOrEqual(-0.5);
+  expect(rows.height).toBeGreaterThanOrEqual(18);
+});

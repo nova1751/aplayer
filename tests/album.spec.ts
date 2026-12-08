@@ -252,3 +252,113 @@ test('shuffle advances in its prepared order and stops after its final track', a
   await expect(album.locator('.aplayer-button')).toHaveAccessibleName('Play');
   expect(await page.evaluate(() => window.sequence)).toEqual([0, 1, 2]);
 });
+
+test('a long track defers its successor until the final window and retries a transient failure', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 40, rate * 2]);
+  let loads = 0;
+  await page.route('**/test-album/track-1.wav', (route) => {
+    loads++;
+    return loads === 1 ? route.fulfill({ status: 503 }) : route.fallback();
+  });
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.2);
+  expect(loads).toBe(0);
+  await page.evaluate(() => window.player.seek(37));
+  await expect.poll(() => loads).toBe(2);
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+  expect(loads).toBe(2);
+});
+
+test('a paused player and a backward seek do not preload a stale successor', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 32, rate]);
+  let loads = 0;
+  page.on('request', (req) => {
+    if (req.url().endsWith('track-1.wav')) loads++;
+  });
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0);
+  await page.evaluate(() => {
+    window.player.seek(1.8);
+    window.player.seek(0);
+    window.player.pause();
+  });
+  await page.waitForTimeout(2400);
+  expect(loads).toBe(0);
+  await page.evaluate(() => window.player.play());
+  await expect.poll(() => loads, { timeout: 5000 }).toBe(1);
+});
+
+test('slow foreground fetch streams natively, emits one event per gesture and prepares its successor', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate, rate]);
+  await page.evaluate(() => {
+    const p = window.player;
+    p.list.audios[0]!.url = '/native-fallback.wav';
+    p.list.switch(0);
+    const original = window.fetch;
+    window.fetch = (input, init) =>
+      String(input).endsWith('/native-fallback.wav')
+        ? new Promise((_, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            }),
+          )
+        : original(input, init);
+  });
+  await page.evaluate(() => {
+    window.gestures = [];
+    window.player.on('play', () => window.gestures.push('play'));
+    window.player.on('pause', () => window.gestures.push('pause'));
+  });
+  const prepared = page.waitForRequest((r) => r.url().endsWith('track-1.wav'));
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(
+    () => window.player.list.index === 0 && window.player.audio.currentTime > 0.05,
+    undefined,
+    { timeout: 9000 },
+  );
+  await prepared;
+  await page.evaluate(() => window.player.pause());
+  await expect.poll(() => page.evaluate(() => window.gestures)).toEqual(['play', 'pause']);
+  await page.evaluate(() => window.player.play());
+  await page.waitForFunction(
+    () => window.player.list.index === 0 && window.player.audio.currentTime > 0.25,
+  );
+  expect(await page.evaluate(() => window.gestures)).toEqual(['play', 'pause', 'play']);
+});
+
+test('a progressing cold download keeps sample-accurate playback past four seconds', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (!String(input).endsWith('track-0.wav')) return response;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes.subarray(0, 44));
+            setTimeout(() => controller.enqueue(bytes.subarray(44, 1024)), 2400);
+            setTimeout(() => {
+              controller.enqueue(bytes.subarray(1024));
+              controller.close();
+            }, 5100);
+          },
+        }),
+      );
+    };
+  });
+  await album.locator('.aplayer-button').click();
+  // The Web Audio transport keeps the configured relative URL. Native fallback
+  // resolves it to an absolute URL and cannot read this route in every browser.
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.05, undefined, {
+    timeout: 10000,
+  });
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-album/track-0.wav');
+});

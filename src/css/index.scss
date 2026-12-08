@@ -1,8 +1,10 @@
 $aplayer-height: 66px;
-$lrc-height: 30px;
+$lrc-line-height: 20px;
+$lrc-height: 2 * $lrc-line-height;
 $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
 
 .aplayer {
+    --aplayer-lrc-line-height: #{$lrc-line-height};
     background: #fff;
     font-family: Arial, Helvetica, sans-serif;
     margin: 5px;
@@ -74,6 +76,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     }
 
     &.aplayer-fixed {
+        --aplayer-lrc-line-height: 16px;
         position: fixed;
         bottom: 0;
         left: 0;
@@ -514,7 +517,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     .aplayer-lrc {
         display: none;
         position: relative;
-        height: $lrc-height;
+        height: calc(2 * var(--aplayer-lrc-line-height));
         text-align: center;
         overflow: hidden;
         margin: -10px 0 7px;
@@ -552,8 +555,8 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
         p {
             font-size: 12px;
             color: #666;
-            line-height: 16px !important;
-            height: 16px !important;
+            line-height: var(--aplayer-lrc-line-height) !important;
+            height: var(--aplayer-lrc-line-height) !important;
             padding: 0 !important;
             margin: 0 !important;
             transition: all 0.5s ease-out;
@@ -564,7 +567,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                 opacity: 1;
                 overflow: visible;
                 height: initial !important;
-                min-height: 16px;
+                min-height: var(--aplayer-lrc-line-height);
             }
         }
 

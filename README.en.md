@@ -92,9 +92,9 @@ new APlayer({
 
 Keep in mind:
 
-- Album mode decodes the current and the next track. Cross-origin sources must allow CORS, and the next track must finish decoding before the switch.
+- The next track starts loading in the final 30 seconds, or immediately for shorter tracks. A transient network failure is retried once. Cross-origin sources must allow CORS, and the next track must finish decoding before the switch.
 - Silence in the files is preserved. With lossy formats, the seam also depends on encoder padding metadata and the browser's decoder.
-- If a source can't be read or decoded, playback falls back to native audio, where a gap is possible.
+- If loading or decoding fails, or startup stalls for four seconds (up to twelve seconds while the download progresses), playback falls back to native streaming, where a gap is possible.
 
 ## Options
 
