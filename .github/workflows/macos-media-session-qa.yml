@@ -23,5 +23,4 @@ jobs:
       - name: Exercise the native browser and macOS media keys
         run: |
           swiftc qa/media-key.swift -o "$RUNNER_TEMP/media-key"
-          if [ "${{ matrix.browser }}" = safari ]; then sudo safaridriver --enable; fi
-          python3 qa/macos.py "${{ matrix.browser }}" "$RUNNER_TEMP/media-key"
+          python3 qa/ordinary.py "${{ matrix.browser }}" "$RUNNER_TEMP/media-key"
