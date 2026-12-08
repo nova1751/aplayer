@@ -11,32 +11,19 @@ const binary = (pkg: string, name: string) => {
   const manifest = require(manifestPath) as { bin: Record<string, string> };
   return join(dirname(manifestPath), manifest.bin[name]);
 };
-const npm = process.env.npm_execpath;
-if (!npm) throw new Error('Use npm run test:package');
 const temp = mkdtempSync(join(tmpdir(), 'aplayer-install-'));
 const out = process.argv[2] ? resolve(process.argv[2]) : temp;
 mkdirSync(out, { recursive: true });
 try {
-  const result = execFileSync(
-    process.execPath,
-    [npm, 'pack', '--json', '--pack-destination', out],
-    { encoding: 'utf8' },
-  );
-  const [{ filename }] = JSON.parse(result);
+  const result = execFileSync('pnpm', ['pack', '--json', '--pack-destination', out], {
+    encoding: 'utf8',
+  });
+  const { filename: tarball } = JSON.parse(result);
   writeFileSync(join(temp, 'package.json'), '{"private":true,"type":"module"}');
-  execFileSync(
-    process.execPath,
-    [
-      npm,
-      'install',
-      '--offline',
-      '--no-audit',
-      '--no-fund',
-      '--ignore-scripts',
-      join(out, filename),
-    ],
-    { cwd: temp, stdio: 'inherit' },
-  );
+  execFileSync('pnpm', ['add', '--offline', '--ignore-scripts', tarball], {
+    cwd: temp,
+    stdio: 'inherit',
+  });
   const usage = `
     const typedOptions: Player.Options = { audio: [] };
     const player = new Player({ ...typedOptions, gapless: { sampleRate: 44100 }, audio: { url: '/album.wav' } });
@@ -89,7 +76,7 @@ try {
         .href,
     },
   });
-  console.log('Verified package:', filename);
+  console.log('Verified package:', tarball);
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

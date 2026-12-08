@@ -40,16 +40,16 @@ Remote lyrics are cancelled when switching tracks, clearing the queue or destroy
 
 ## Development
 
-Use the Node.js version in `.node-version` and npm version in `package.json`. Local development and CI share `package-lock.json`. Run `npm ci`, then install the three browser engines with `npx playwright install --with-deps chromium firefox webkit`. Headless Linux needs a working audio output, such as a PulseAudio null sink.
+Use the Node.js version in `.node-version` and pnpm version in `package.json`. Local development and CI share `pnpm-lock.yaml`. Run `pnpm install --frozen-lockfile`, then install the three browser engines with `pnpm exec playwright install --with-deps chromium firefox webkit`. Headless Linux needs a working audio output, such as a PulseAudio null sink.
 
 | Command | Purpose |
 | --- | --- |
-| `npm run check` | Run Biome lint and formatting checks, strict TypeScript checks and unit tests |
-| `npm run format` | Format TypeScript and JSON files |
-| `npm run test:unit` | Check track normalization, subscriptions and time formatting with the Node.js test runner |
-| `npm run build` | Build all JavaScript entry points, styles and declarations |
-| `npm test` | Unit and browser tests for sample-accurate playback, lyrics, keyboard navigation, lifecycle and axe accessibility checks |
-| `npm run test:package` | Install the tarball offline, verify its type exports and test the installed player |
+| `pnpm run check` | Run Biome lint and formatting checks, strict TypeScript checks and unit tests |
+| `pnpm run format` | Format TypeScript and JSON files |
+| `pnpm run test:unit` | Check track normalization, subscriptions and time formatting with the Node.js test runner |
+| `pnpm run build` | Build all JavaScript entry points, styles and declarations |
+| `pnpm test` | Unit and browser tests for sample-accurate playback, lyrics, keyboard navigation, lifecycle and axe accessibility checks |
+| `pnpm run test:package` | Install the tarball offline, verify its type exports and test the installed player |
 
 Push a version tag matching `package.json` to prepare a GitHub Release draft with the verified tarball. Publishing the release invokes the npm workflow using OIDC. [Release workflow](./.github/workflows/publish.yml)
 
