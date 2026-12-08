@@ -2,16 +2,10 @@ const isMobile = /mobile/i.test(globalThis.navigator?.userAgent || '');
 
 const utils = {
 
-    /**
-    * Parse second to time string
-    *
-    * @param {Number} second
-    * @return {String} 00:00 or 00:00:00
-    */
-    secondToTime: (second) => {
+    secondToTime: (second: number) => {
         if (second === Infinity) return 'LIVE';
         if (!Number.isFinite(second)) return '00:00';
-        const add0 = (num) => num < 10 ? '0' + num : '' + num;
+        const add0 = (num: number) => String(num).padStart(2, '0');
         const hour = Math.floor(second / 3600);
         const min = Math.floor((second - hour * 3600) / 60);
         const sec = Math.floor(second - hour * 3600 - min * 60);
@@ -20,17 +14,15 @@ const utils = {
 
     isMobile: isMobile,
 
-    nameMap: {
-        dragStart: isMobile ? 'touchstart' : 'mousedown',
-        dragMove: isMobile ? 'touchmove' : 'mousemove',
-        dragEnd: isMobile ? 'touchend' : 'mouseup'
-    },
+    nameMap: isMobile
+        ? { dragStart: 'touchstart', dragMove: 'touchmove', dragEnd: 'touchend' } as const
+        : { dragStart: 'mousedown', dragMove: 'mousemove', dragEnd: 'mouseup' } as const,
 
     /**
      * get random order, using Fisher–Yates shuffle
      */
-    randomOrder: (length) => {
-        function shuffle (arr) {
+    randomOrder: (length: number) => {
+        function shuffle (arr: number[]) {
             for (let i = arr.length - 1; i >= 0; i--) {
                 const randomIndex = Math.floor(Math.random() * (i + 1));
                 const itemAtIndex = arr[randomIndex];
@@ -39,9 +31,7 @@ const utils = {
             }
             return arr;
         }
-        return shuffle([...Array(length)].map(function (item, i) {
-            return i;
-        }));
+        return shuffle(Array.from({ length }, (_, index) => index));
     }
 };
 

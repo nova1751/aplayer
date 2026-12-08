@@ -1,0 +1,79 @@
+import type APlayer from './core/player.js';
+
+export type CustomSource = (audio: HTMLAudioElement, track: Track, player: APlayer, signal: AbortSignal) => void | Promise<void>;
+export type NormalizedTrack = Track & Required<Pick<Track, 'artist' | 'name' | 'type'>>;
+export type PlayerOptions = Required<Pick<Options, 'container' | 'fixed' | 'mini' | 'autoplay' | 'mutex' |
+  'gapless' | 'lrcType' | 'preload' | 'theme' | 'loop' | 'order' | 'volume' | 'listFolded' | 'listMaxHeight' |
+  'storageName'>> & Pick<Options, 'customAudioType'> & { audio: NormalizedTrack[] };
+
+export interface Track {
+  url: string;
+  name?: string;
+  artist?: string;
+  cover?: string;
+  theme?: string;
+  lrc?: string;
+  type?: string;
+  title?: string;
+  author?: string;
+  pic?: string;
+}
+
+export interface Options {
+  container?: HTMLElement;
+  /** Legacy option aliases supported since APlayer 1.x. */
+  element?: HTMLElement;
+  music?: Track | readonly Track[];
+  narrow?: boolean;
+  showlrc?: Options['lrcType'];
+  lrc?: Options['lrcType'];
+  listmaxheight?: string;
+  audio?: Track | readonly Track[];
+  gapless?: boolean | { sampleRate: number };
+  preload?: 'auto' | 'metadata' | 'none';
+  autoplay?: boolean;
+  fixed?: boolean;
+  mini?: boolean;
+  mutex?: boolean;
+  loop?: 'all' | 'one' | 'none';
+  order?: 'list' | 'random';
+  lrcType?: 0 | 1 | 2 | 3 | true;
+  volume?: number;
+  theme?: string;
+  listFolded?: boolean;
+  listMaxHeight?: string;
+  storageName?: string;
+  customAudioType?: Record<string, CustomSource>;
+}
+
+/** Interface shared by the native element and the Web Audio transport. */
+export interface MediaClock extends EventTarget {
+  readonly currentSrc: string;
+  readonly duration: number;
+  readonly paused: boolean;
+  readonly readyState: number;
+  readonly ended: boolean;
+  readonly seeking: boolean;
+  readonly playbackRate: number;
+  readonly buffered: { readonly length: number; end(index: number): number };
+  src: string;
+  currentTime: number;
+  volume: number;
+  muted: boolean;
+  play(): Promise<void>;
+  pause(): void;
+}
+
+export type MediaEvent = 'abort' | 'canplay' | 'canplaythrough' | 'durationchange' | 'emptied' |
+  'ended' | 'error' | 'loadeddata' | 'loadedmetadata' | 'loadstart' | 'mozaudioavailable' |
+  'pause' | 'play' | 'playing' | 'progress' | 'ratechange' | 'seeked' | 'seeking' |
+  'stalled' | 'suspend' | 'timeupdate' | 'volumechange' | 'waiting';
+
+export type Events = Record<MediaEvent, Event> &
+  Record<'destroy' | 'listshow' | 'listhide' | 'listclear' | 'noticehide' | 'lrcshow' | 'lrchide', void> & {
+    listswitch: { index: number };
+    trackchange: { index: number; track: NormalizedTrack } | { index: null; track: null };
+    listadd: { audios: Track | readonly Track[] };
+    listremove: { index: number };
+    noticeshow: { text: string };
+  };

@@ -7,8 +7,8 @@ test.beforeEach(async ({ page }) => {
 
 test('immutable inputs can be shared by players and playlist edits preserve DOM identity', async ({ page }) => {
   const result = await page.evaluate(() => {
-    const Player = (window as any).APlayer;
-    const root = document.querySelector('#player')!;
+    const Player = window.APlayer;
+    const root = document.querySelector<HTMLElement>('#player')!;
     const other = document.body.appendChild(document.createElement('div'));
     const track = Object.freeze({ title: 'Original', author: 'Artist', url: '/a.wav' });
     const tracks = Object.freeze([track]);
@@ -34,12 +34,14 @@ test('immutable inputs can be shared by players and playlist edits preserve DOM 
 
 test('remount clears fixed state, keeps host styling and needs no idle polling', async ({ page }) => {
   const result = await page.evaluate(() => {
-    const Player = (window as any).APlayer;
-    const root = document.querySelector('#player')!;
+    const Player = window.APlayer;
+    const root = document.querySelector<HTMLElement>('#player')!;
     root.className = 'host aplayer';
     const original = window.setInterval;
     let intervals = 0;
-    window.setInterval = (...args) => { intervals++; return original(...args); };
+    window.setInterval = new Proxy(original, {
+      apply(target, receiver, args) { intervals++; return Reflect.apply(target, receiver, args); },
+    });
     const fixed = new Player({ container: root, fixed: true, audio: [] });
     root.classList.add('host-mounted');
     fixed.destroy(); fixed.destroy();
@@ -62,22 +64,22 @@ test('remote lyrics follow the current track across cancellation, removal and ba
   }));
   const pending = page.waitForRequest('**/late.lrc');
   await page.evaluate(() => {
-    const p = new (window as any).APlayer({ container: document.querySelector('#player'), lrcType: 3,
+    const p = new window.APlayer({ container: document.querySelector<HTMLElement>('#player')!, lrcType: 3,
       preload: 'none', audio: [{ url: '/a.wav', lrc: '/late.lrc' }, { url: '/b.wav', lrc: '/now.lrc' }] });
-    (window as any).p = p;
+    window.p = p;
   });
   await pending;
-  await page.evaluate(() => { const p = (window as any).p; p.list.switch(1); p.list.remove(0); });
+  await page.evaluate(() => { const p = window.p; p.list.switch(1); p.list.remove(0); });
   const lines = page.locator('.aplayer-lrc-contents p');
   await expect(lines).toHaveCount(3);
   await expect(lines.last()).toHaveText('<b>Second</b>');
   const result = await page.evaluate(() => {
-    const p = (window as any).p;
-    p.lrc.update(2);
-    const end = p.lrc.index;
-    p.lrc.update(0);
-    const beginning = p.lrc.index;
-    const times = p.lrc.current.map((cue: [number, string]) => cue[0]);
+    const p = window.p;
+    p.lrc!.update(2);
+    const end = p.lrc!.index;
+    p.lrc!.update(0);
+    const beginning = p.lrc!.index;
+    const times = p.lrc!.current.map((cue: [number, string]) => cue[0]);
     p.list.clear();
     const empty = p.template.lrc.children.length;
     p.destroy();
@@ -88,10 +90,10 @@ test('remote lyrics follow the current track across cancellation, removal and ba
 
 test('async custom sources wait for readiness and can cancel a superseded track', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const Player = (window as any).APlayer;
+    const Player = window.APlayer;
     const requests: { signal: AbortSignal; resolve: () => void }[] = [];
     let plays = 0;
-    const p = new Player({ container: document.querySelector('#player'), preload: 'none',
+    const p = new Player({ container: document.querySelector<HTMLElement>('#player')!, preload: 'none',
       audio: [{ url: '/1', type: 'loader' }, { url: '/2', type: 'loader' }],
       customAudioType: { loader: async (audio: HTMLAudioElement, track: { url: string }, _p: unknown, signal: AbortSignal) => {
         await new Promise<void>(resolve => requests.push({ signal, resolve }));
@@ -105,7 +107,7 @@ test('async custom sources wait for readiness and can cancel a superseded track'
     const before = plays;
     requests[1].resolve();
     await new Promise(resolve => setTimeout(resolve, 0));
-    const latest = p.audio.dataset.ready;
+    const latest = p.nativeAudio.dataset.ready;
     p.destroy();
     return { before, plays, latest, aborted: requests.every(r => r.signal.aborted) };
   });
@@ -114,7 +116,7 @@ test('async custom sources wait for readiness and can cancel a superseded track'
 
 test('a rejected play request cannot pause a newer playback attempt', async ({ page }) => {
   const paused = await page.evaluate(async () => {
-    const p = new (window as any).APlayer({ container: document.querySelector('#player'), preload: 'none',
+    const p = new window.APlayer({ container: document.querySelector<HTMLElement>('#player')!, preload: 'none',
       audio: [{ url: '/a' }, { url: '/b' }] });
     let reject!: (error: Error) => void;
     p.audio.play = () => new Promise((_, fail) => { reject = fail; });
@@ -132,10 +134,10 @@ test('a rejected play request cannot pause a newer playback attempt', async ({ p
 
 test('trackchange reports committed state after switches, removals and clearing', async ({ page }) => {
   const states = await page.evaluate(() => {
-    const p = new (window as any).APlayer({ container: document.querySelector('#player'), preload: 'none',
+    const p = new window.APlayer({ container: document.querySelector<HTMLElement>('#player')!, preload: 'none',
       audio: [{ name: 'A', url: '/a' }, { name: 'B', url: '/b' }] });
     const values: unknown[] = [];
-    p.on('trackchange', ({ index, track }: {index: number | null; track: {name: string} | null}) => {
+    p.on('trackchange', ({ index, track }) => {
       values.push([index, track?.name ?? null, track === p.currentTrack, p.template.title.textContent]);
     });
     p.list.switch(1);

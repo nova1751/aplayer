@@ -1,5 +1,7 @@
-export function normalizeTracks(input = []) {
-    const tracks = Array.isArray(input) ? input : [input];
+import type { Options, PlayerOptions, Track, NormalizedTrack } from '../types.js';
+
+export function normalizeTracks(input: Track | readonly Track[] = []): NormalizedTrack[] {
+    const tracks: readonly Track[] = 'url' in input ? [input] : input;
     return tracks.map(track => ({
         ...track,
         name: track.name || track.title || 'Audio name',
@@ -9,9 +11,10 @@ export function normalizeTracks(input = []) {
     }));
 }
 
-export default function handleOptions(input = {}) {
-    const options = {
-        container: input.element || document.querySelector('.aplayer'),
+export default function handleOptions(input: Options = {}): PlayerOptions {
+    const container = input.container ?? input.element ?? document.querySelector<HTMLElement>('.aplayer');
+    if (!container) throw new TypeError('APlayer requires a container element.');
+    const options: PlayerOptions = {
         mini: input.narrow || input.fixed || false,
         fixed: false,
         autoplay: false,
@@ -27,9 +30,9 @@ export default function handleOptions(input = {}) {
         listMaxHeight: input.listmaxheight || '250px',
         storageName: 'aplayer-setting',
         ...input,
+        container,
         audio: normalizeTracks(input.audio ?? input.music),
     };
-    if (!options.container) throw new TypeError('APlayer requires a container element.');
     if (options.audio.length <= 1 && options.loop === 'one') options.loop = 'all';
     return options;
 }

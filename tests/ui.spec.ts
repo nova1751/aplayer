@@ -4,10 +4,10 @@ async function mount(page: Page, fixed = false) {
   await page.goto('/');
   await page.addScriptTag({ url: '/APlayer.min.js' });
   await page.evaluate((fixed) => {
-    const w = window as any;
+    const w = window;
     const form = document.createElement('form');
     form.onsubmit = (event) => { event.preventDefault(); w.submitted = true; };
-    const container = document.querySelector('#player')!;
+    const container = document.querySelector<HTMLElement>('#player')!;
     container.before(form);
     form.append(container);
     w.player = new w.APlayer({ container, fixed, preload: 'none', audio: [
@@ -33,7 +33,7 @@ for (const fixed of [false, true]) {
     }
     // Supply deterministic native metadata without a network/decoder dependency.
     await page.evaluate(() => {
-      const p = (window as any).player;
+      const p = window.player;
       Object.defineProperty(p.audio, 'duration', { value: 12 });
       Object.defineProperty(p.audio, 'currentTime', { value: 0, writable: true });
       p.audio.dispatchEvent(new Event('durationchange'));
@@ -42,16 +42,16 @@ for (const fixed of [false, true]) {
     for (const [key, expected] of [['ArrowRight', '5'], ['End', '12'], ['ArrowLeft', '7'], ['Home', '0']]) {
       await slider.press(key);
       await expect(slider).toHaveAttribute('aria-valuenow', expected);
-      expect(await page.evaluate(() => (window as any).player.audio.currentTime)).toBe(Number(expected));
+      expect(await page.evaluate(() => window.player.audio.currentTime)).toBe(Number(expected));
     }
-    expect(await page.evaluate(() => !!(window as any).submitted)).toBe(false);
+    expect(await page.evaluate(() => !!window.submitted)).toBe(false);
   });
 }
 
 test('subscriptions detach independently and unmount releases active drags', async ({ page }) => {
   await mount(page);
   const result = await page.evaluate(() => {
-    const p = (window as any).player;
+    const p = window.player;
     const seen: number[] = [];
     const listener = ({ index }: { index: number }) => seen.push(index);
     const stop = p.on('listswitch', listener);
@@ -73,9 +73,9 @@ test('subscriptions detach independently and unmount releases active drags', asy
 test('storage accepts saved silence, malformed preferences and blocked writes', async ({ page }) => {
   await mount(page);
   const volumes = await page.evaluate(() => {
-    const w = window as any;
+    const w = window;
     w.player.destroy();
-    const make = () => new w.APlayer({ container: document.querySelector('#player'), volume: 0.65, audio: [] });
+    const make = () => new w.APlayer({ container: document.querySelector<HTMLElement>('#player')!, volume: 0.65, audio: [] });
     localStorage.setItem('aplayer-setting', '{"volume":0}');
     const saved = make();
     const zero = saved.volume(); saved.destroy();

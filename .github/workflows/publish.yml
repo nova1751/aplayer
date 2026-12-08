@@ -29,7 +29,7 @@ jobs:
           path: release
       - name: Check for an identical published version
         id: registry
-        run: node scripts/registry-state.mjs release/*.tgz
+        run: node scripts/registry-state.ts release/*.tgz
       - name: Publish verified tarball
         if: steps.registry.outputs.present == 'false'
         run: npm publish release/*.tgz --access public --provenance --registry=https://registry.npmjs.org/

@@ -1,9 +1,12 @@
-import utils from './utils';
-import Icons from './icons';
+import type APlayer from './player.js';
+type DragEvent = MouseEvent | TouchEvent;
+import utils from './utils.js';
+import Icons from './icons.js';
 
 class Controller {
-    constructor (player) {
-        this.player = player;
+    private readonly listeners: AbortController;
+
+    constructor (private readonly player: APlayer) {
         // A drag can outlive the element when a router unmounts the player.
         this.listeners = new AbortController();
 
@@ -32,8 +35,8 @@ class Controller {
 
     initPlayBar () {
         const bar = this.player.template.barWrap;
-        const fraction = (event) => {
-            const x = event.changedTouches?.[0].clientX ?? event.clientX;
+        const fraction = (event: DragEvent) => {
+            const x = 'changedTouches' in event ? event.changedTouches[0].clientX : event.clientX;
             const rect = bar.getBoundingClientRect();
             return rect.width ? Math.min(1, Math.max(0, (x - rect.left) / rect.width)) : 0;
         };
@@ -54,7 +57,7 @@ class Controller {
             this.player.seek(target);
         });
 
-        const thumbMove = (event) => {
+        const thumbMove = (event: DragEvent) => {
             const percentage = fraction(event);
             const time = percentage * this.player.duration;
             this.player.bar.set('played', percentage, 'width');
@@ -63,7 +66,7 @@ class Controller {
             this.player.template.updateSeekPosition(time, this.player.duration);
         };
 
-        const thumbUp = (e) => {
+        const thumbUp = (e: DragEvent) => {
             document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
             document.removeEventListener(utils.nameMap.dragMove, thumbMove);
             this.player.seek(fraction(e) * this.player.duration);
@@ -91,13 +94,13 @@ class Controller {
             }
         });
 
-        const thumbMove = (e) => {
-            const y = e.changedTouches?.[0].clientY ?? e.clientY;
+        const thumbMove = (e: DragEvent) => {
+            const y = 'changedTouches' in e ? e.changedTouches[0].clientY : e.clientY;
             const rect = this.player.template.volumeBar.getBoundingClientRect();
             if (rect.height) this.player.volume(1 - (y - rect.top) / rect.height);
         };
 
-        const thumbUp = (e) => {
+        const thumbUp = (e: DragEvent) => {
             this.player.template.volumeBarWrap.classList.remove('aplayer-volume-bar-wrap-active');
             document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
             document.removeEventListener(utils.nameMap.dragMove, thumbMove);

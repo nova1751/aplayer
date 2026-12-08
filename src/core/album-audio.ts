@@ -1,3 +1,5 @@
+import type { MediaClock } from '../types.js';
+
 /** APlayer's media clock for albums. Only the current and following track are retained. */
 type Track = {
   url: string;
@@ -26,7 +28,7 @@ function release(t?: Track) {
   t?.request.abort();
 }
 
-export class AlbumAudio extends EventTarget {
+export class AlbumAudio extends EventTarget implements MediaClock {
   private ctx?: AudioContext;
   private gain?: GainNode;
   private current?: Track;

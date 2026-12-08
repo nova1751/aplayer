@@ -1,9 +1,9 @@
+import type Template from './template.js';
+
 class Bar {
-    constructor (template) {
-        this.elements = {};
-        this.elements.volume = template.volume;
-        this.elements.played = template.played;
-        this.elements.loaded = template.loaded;
+    private readonly elements: Pick<Template, 'volume' | 'played' | 'loaded'>;
+    constructor (template: Template) {
+        this.elements = template;
     }
 
     /**
@@ -13,13 +13,13 @@ class Bar {
      * @param {Number} percentage
      * @param {String} direction - Point out the direction of this bar, Should be height or width
      */
-    set (type, percentage, direction) {
+    set (type: keyof Bar['elements'], percentage: number, direction: 'width' | 'height') {
         percentage = Number.isFinite(percentage) ? Math.max(percentage, 0) : 0;
         percentage = Math.min(percentage, 1);
         this.elements[type].style[direction] = percentage * 100 + '%';
     }
 
-    get (type, direction) {
+    get (type: keyof Bar['elements'], direction: 'width' | 'height') {
         return parseFloat(this.elements[type].style[direction]) / 100;
     }
 }

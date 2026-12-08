@@ -13,7 +13,7 @@ export default defineConfig({
     { name: 'webkit', use: devices['Desktop Safari'] },
   ],
   webServer: {
-    command: 'node tests/server.mjs',
+    command: 'node tests/server.ts',
     url: 'http://127.0.0.1:4371/',
     reuseExistingServer: false,
   },

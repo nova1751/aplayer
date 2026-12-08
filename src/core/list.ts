@@ -1,9 +1,13 @@
-import { normalizeTracks } from './options';
-import utils from './utils';
+import type APlayer from './player.js';
+import type { Track, NormalizedTrack } from '../types.js';
+import { normalizeTracks } from './options.js';
+import utils from './utils.js';
 
 class List {
-    constructor (player) {
-        this.player = player;
+    index: number;
+    audios: NormalizedTrack[];
+    private scrollRevision = 0;
+    constructor (private readonly player: APlayer) {
         this.index = 0;
         this.audios = this.player.options.audio;
 
@@ -12,7 +16,7 @@ class List {
 
     bindEvents () {
         this.player.template.list.addEventListener('click', (e) => {
-            const row = e.target.closest('li');
+            const row = e.target instanceof Element ? e.target.closest('li') : null;
             const list = this.player.template.listOl;
             if (!row || row.parentElement !== list) return;
             const audioIndex = Array.prototype.indexOf.call(list.children, row);
@@ -26,7 +30,7 @@ class List {
         });
     }
 
-    scrollToCurrentTrack (animate) {
+    scrollToCurrentTrack (animate: boolean) {
         const { list, listOl } = this.player.template;
         const active = listOl.children[this.index];
         if (!active || list.classList.contains('aplayer-list-hide')) return;
@@ -34,7 +38,7 @@ class List {
         const rect = active.getBoundingClientRect();
         const offset = rect.top < top ? rect.top - top : Math.max(0, rect.bottom - top - listOl.clientHeight);
         const target = listOl.scrollTop + offset;
-        const revision = this.scrollRevision = (this.scrollRevision || 0) + 1;
+        const revision = ++this.scrollRevision;
         const smooth = animate && offset && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         listOl.scrollTo({ top: target, behavior: smooth ? 'smooth' : 'instant' });
         if (animate && !offset) requestAnimationFrame(() => {
@@ -64,12 +68,12 @@ class List {
         }
     }
 
-    add (audios) {
+    add (input: Track | readonly Track[]) {
         this.player.events.trigger('listadd', {
-            audios: audios,
+            audios: input,
         });
 
-        audios = normalizeTracks(audios);
+        const audios = normalizeTracks(input);
         if (!audios.length) return;
         const wasSingle = !(this.audios.length > 1);
         const wasEmpty = this.audios.length === 0;
@@ -93,7 +97,7 @@ class List {
         this.player.albumAudio?.refreshNext();
     }
 
-    remove (index) {
+    remove (index: number) {
         this.player.events.trigger('listremove', {
             index: index,
         });
@@ -101,7 +105,7 @@ class List {
             if (this.audios.length > 1) {
                 const list = this.player.container.querySelectorAll('.aplayer-list li');
                 list[index].remove();
-                this.player.template.listCurs = this.player.template.listOl.querySelectorAll('.aplayer-list-cur');
+                this.player.template.listCurs = Array.from(this.player.template.listOl.querySelectorAll<HTMLElement>('.aplayer-list-cur'));
 
                 this.audios.splice(index, 1);
                 this.player.randomOrder = this.player.randomOrder.filter((i) => i !== index).map((i) => i > index ? i - 1 : i);
@@ -120,7 +124,7 @@ class List {
                 }
 
                 for (let i = index; i < list.length; i++) {
-                    list[i].getElementsByClassName('aplayer-list-index')[0].textContent = i;
+                    list[i].getElementsByClassName('aplayer-list-index')[0].textContent = String(i);
                 }
                 if (this.audios.length === 1) {
                     this.player.container.classList.remove('aplayer-withlist');
@@ -134,7 +138,7 @@ class List {
         this.player.albumAudio?.refreshNext();
     }
 
-    switch (index) {
+    switch (index: number) {
         this.player.events.trigger('listswitch', {
             index: index,
         });
@@ -170,7 +174,7 @@ class List {
 
     notifyTrackChange () {
         const track = this.player.currentTrack;
-        this.player.events.trigger('trackchange', { index: track ? this.index : null, track });
+        this.player.events.trigger('trackchange', track ? { index: this.index, track } : { index: null, track: null });
     }
 
     clear () {
@@ -187,8 +191,8 @@ class List {
             this.player.hls = null;
         }
         if (this.player.audio === this.player.nativeAudio) {
-            this.player.audio.removeAttribute('src');
-            this.player.audio.load();
+            this.player.nativeAudio.removeAttribute('src');
+            this.player.nativeAudio.load();
         } else {
             this.player.audio.src = '';
         }

@@ -14,12 +14,18 @@ try {
   writeFileSync(join(temp, 'package.json'), '{"private":true,"type":"module"}');
   execFileSync('npm', ['install', '--offline', '--no-audit', '--no-fund', '--ignore-scripts', join(out, filename)], { cwd: temp, stdio: 'inherit' });
   const usage = `
-    const player = new Player({ gapless: { sampleRate: 44100 }, audio: { url: '/album.wav' } });
+    const typedOptions: Player.Options = { audio: [] };
+    const player = new Player({ ...typedOptions, gapless: { sampleRate: 44100 }, audio: { url: '/album.wav' } });
     const unsubscribe: () => void = player.on('listswitch', ({ index }) => player.list.switch(index));
+    const current: Player.Track | null = player.currentTrack;
+    // @ts-expect-error An empty playlist has no current track.
+    player.currentTrack.url;
+    // @ts-expect-error Unknown event names are rejected.
+    player.on('trackChanged', () => {});
     player.seek(player.audio.currentTime);
     unsubscribe();
   `;
-  writeFileSync(join(temp, 'use.mts'), "import Player from '@nova1751/aplayer';" + usage);
+  writeFileSync(join(temp, 'use.mts'), "import Player, { type Options, type Track } from '@nova1751/aplayer'; import '@nova1751/aplayer/style.css'; const options: Options = {}; const tracks: Track[] = [];" + usage);
   writeFileSync(join(temp, 'use.cts'), "import Player = require('@nova1751/aplayer');" + usage);
   execFileSync(process.execPath, [join(project, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict',
     '--target', 'es2022', '--module', 'nodenext', 'use.mts', 'use.cts'], { cwd: temp, stdio: 'inherit' });

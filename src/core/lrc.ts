@@ -1,11 +1,20 @@
+import type APlayer from './player.js';
+import type { Track } from '../types.js';
+type Cue = [time: number, text: string];
+
 class Lrc {
-    constructor ({ container, async, player }) {
+    readonly container: HTMLElement;
+    readonly async: boolean;
+    private readonly player: APlayer;
+    private cache = new WeakMap<Track, { source: string; cues: Cue[] }>();
+    private request?: AbortController;
+    current: Cue[] = [];
+    index = -1;
+
+    constructor ({ container, async, player }: { container: HTMLElement; async: boolean; player: APlayer }) {
         this.container = container;
         this.async = async;
         this.player = player;
-        this.cache = new WeakMap();
-        this.current = [];
-        this.index = -1;
     }
 
     show () {
@@ -41,7 +50,7 @@ class Lrc {
         this.container.style.transform = `translateY(${-index * 16}px)`;
     }
 
-    render (cues) {
+    render (cues: Cue[]) {
         const fragment = document.createDocumentFragment();
         for (const [, text] of cues) {
             const line = document.createElement('p');
@@ -55,7 +64,7 @@ class Lrc {
         this.update();
     }
 
-    switch (index) {
+    switch (index: number) {
         this.request?.abort();
         const track = this.player.list.audios[index];
         const source = track?.lrc;
@@ -77,7 +86,7 @@ class Lrc {
         }
     }
 
-    async load (track, source, signal) {
+    private async load (track: Track, source: string, signal: AbortSignal) {
         try {
             const response = await fetch(source, { signal });
             if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -88,13 +97,13 @@ class Lrc {
             this.render(cues);
         } catch (error) {
             if (signal.aborted) return;
-            this.player.notice('LRC file request failed: ' + error.message);
+            this.player.notice('LRC file request failed: ' + (error instanceof Error ? error.message : String(error)));
             this.render([[0, 'Not available']]);
         }
     }
 
-    parse (source) {
-        const cues = [];
+    parse (source: string) {
+        const cues: Cue[] = [];
         const offset = Number(source.match(/\[offset:\s*([+-]?\d+)\s*\]/i)?.[1] || 0) / 1000;
         const lines = source.replace(/([^\]\n])(?=\[\d{1,3}:\d{2})/g, '$1\n').split(/\r?\n/);
         for (const line of lines) {

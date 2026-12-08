@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-import { rate, wav } from './wav.mjs';
+import { rate, wav } from './wav.ts';
 
 // Off the 128-frame Web Audio render quantum and the MP3 frame boundary.
 const lengths = [28739, 33617, 41951];
@@ -18,7 +18,7 @@ async function testAlbum(page: Page, frames = lengths, gapless: true | { sampleR
     const url = '/aplayer.mjs';
     const { default: APlayer } = await import(url);
     const player = new APlayer({
-      container: document.querySelector('#player'), gapless, preload: 'none',
+      container: document.querySelector<HTMLElement>('#player')!, gapless, preload: 'none',
       audio: urls.map((url, i) => ({ name: `Track ${i + 1}`, url })),
     });
     Object.assign(window, { player });
@@ -135,7 +135,7 @@ test('an unreadable Web Audio source can still play as native media', async ({ p
   // The other host serves valid WAV data without CORS headers. Use a real HTTP
   // response because some engines load native media outside Playwright routing.
   await page.evaluate(() => {
-    const p = (window as any).player;
+    const p = window.player;
     const url = new URL('/native-fallback.wav', location.href);
     url.hostname = 'localhost';
     p.list.audios[0].url = url.href;
@@ -143,7 +143,7 @@ test('an unreadable Web Audio source can still play as native media', async ({ p
   });
   await album.locator('.aplayer-button').click();
   await page.waitForFunction(() => {
-    const p = (window as any).player;
+    const p = window.player;
     return p.list.index === 0 && p.audio.currentTime > 0.1 && p.audio.currentSrc.endsWith('/native-fallback.wav');
   });
   await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
@@ -168,8 +168,8 @@ test('classic script exposes a constructor and native playback is the default', 
   await page.goto('/');
   await page.addScriptTag({ url: '/APlayer.min.js' });
   const native = await page.evaluate(() => {
-    const Player = (window as any).APlayer;
-    const p = new Player({ container: document.querySelector('#player'), audio: [], preload: 'none' });
+    const Player = window.APlayer;
+    const p = new Player({ container: document.querySelector<HTMLElement>('#player')!, audio: [], preload: 'none' });
     p.list.add([{ name: 'First', url: '/untouched.wav' }]);
     const isNative = p.audio instanceof HTMLAudioElement;
     p.destroy();
@@ -181,7 +181,7 @@ test('classic script exposes a constructor and native playback is the default', 
 test('switching to a custom source hands the native element to its handler', async ({ page }) => {
   await testAlbum(page);
   const result = await page.evaluate(() => {
-    const p = (window as any).player;
+    const p = window.player;
     const clock = p.audio;
     let native = false;
     p.options.customAudioType = { custom: (audio: HTMLAudioElement) => { native = audio instanceof HTMLAudioElement; } };
@@ -198,7 +198,7 @@ test('switching to a custom source hands the native element to its handler', asy
 test('shuffle advances in its prepared order and stops after its final track', async ({ page }) => {
   const album = await testAlbum(page, [rate, rate, rate]);
   await page.evaluate(() => {
-    const p = (window as any).player;
+    const p = window.player;
     p.options.order = 'random'; p.options.loop = 'none';
     p.randomOrder = [2, 0, 1]; p.list.switch(2);
     const sequence: number[] = [];
@@ -209,5 +209,5 @@ test('shuffle advances in its prepared order and stops after its final track', a
   await expect(album.locator('.aplayer-button')).toHaveAccessibleName('Pause');
   await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
   await expect(album.locator('.aplayer-button')).toHaveAccessibleName('Play');
-  expect(await page.evaluate(() => (window as any).sequence)).toEqual([0, 1, 2]);
+  expect(await page.evaluate(() => window.sequence)).toEqual([0, 1, 2]);
 });

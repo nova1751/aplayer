@@ -1,7 +1,7 @@
 export const rate = 44100;
-const signal = (frame) => (frame * 29 % 1801) - 900;
+const signal = (frame: number) => (frame * 29 % 1801) - 900;
 
-export function wav(first, frames) {
+export function wav(first: number, frames: number) {
   const data = Buffer.alloc(44 + frames * 2);
   data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVEfmt ', 8);
   data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22);
