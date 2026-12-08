@@ -32,8 +32,8 @@ jobs:
           file=(release/*.tgz)
           name=$(basename "${file[0]}")
           expected="sha256:$(sha256sum "${file[0]}" | cut -d' ' -f1)"
-          release_id=$(gh release view "$tag" --json databaseId --jq .databaseId)
-          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets")
+          release_url=$(gh release view "$tag" --json apiUrl --jq .apiUrl)
+          assets=$(gh api "$release_url" --jq '.assets')
           existing=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .digest' <<< "$assets")
           if [[ -n "$existing" ]]; then
             test "$existing" = "$expected"
