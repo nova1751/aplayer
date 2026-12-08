@@ -57,6 +57,8 @@ class APlayer {
   private readonly originalClasses: Set<string>;
   private readonly mediaListeners = new AbortController();
   private playRevision = 0;
+  /** Playback stopped because the source failed, so the next track should start by itself. */
+  private resumeOnSwitch = false;
   private customRequest: AbortController | null = null;
   private customReady: Promise<void> | null = null;
   private noticeTime?: number;
@@ -207,15 +209,23 @@ class APlayer {
 
     // audio download error: an error occurs
     let skipTime: number | undefined;
+    let failures = 0;
+    for (const event of ['playing', 'listclear'] as const)
+      this.on(event, () => {
+        failures = 0;
+      });
     this.on('error', () => {
       clearTimeout(skipTime);
-      if (this.list.audios.length > 1) {
+      if (++failures < this.list.audios.length) {
         this.notice('An audio error has occurred, player will skip forward in 2 seconds.');
         skipTime = window.setTimeout(() => {
           this.skipForward();
         }, 2000);
-      } else if (this.list.audios.length === 1) {
-        this.notice('An audio error has occurred.');
+      } else {
+        // Every track has failed in a row. Stop instead of cycling through the list forever.
+        failures = 0;
+        this.pause();
+        if (this.list.audios.length) this.notice('An audio error has occurred.');
       }
     });
     this.on('destroy', () => clearTimeout(skipTime));
@@ -321,7 +331,7 @@ class APlayer {
     }
     if (media === this.albumAudio) {
       media.src = audio.url;
-      if (!this.paused) this.play();
+      if (!this.paused || this.resumeOnSwitch) this.play();
       return;
     }
 
@@ -360,7 +370,7 @@ class APlayer {
     }
     this.seek(0);
 
-    if (!this.paused) this.play();
+    if (!this.paused || this.resumeOnSwitch) this.play();
   }
 
   theme(
@@ -415,11 +425,15 @@ class APlayer {
   play() {
     if (this.destroyed || !this.list.audios.length) return;
     const revision = ++this.playRevision;
+    this.resumeOnSwitch = false;
     this.setUIPlaying();
     const failed = (error: unknown) => {
       if (this.playRevision !== revision) return;
       this.setUIPaused();
-      if (!(error instanceof DOMException && error.name === 'AbortError')) console.warn(error);
+      const name = error instanceof DOMException ? error.name : '';
+      // A blocked or interrupted request is not a broken source and must not restart by itself.
+      this.resumeOnSwitch = name !== 'NotAllowedError' && name !== 'AbortError';
+      if (name !== 'AbortError') console.warn(error);
     };
     try {
       if (this.customReady) {
@@ -448,6 +462,7 @@ class APlayer {
 
   pause() {
     ++this.playRevision;
+    this.resumeOnSwitch = false;
     this.setUIPaused();
     this.audio.pause();
   }

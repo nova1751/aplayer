@@ -15,6 +15,10 @@ export default function handleOptions(input: Options = {}): PlayerOptions {
   const container =
     input.container ?? input.element ?? document.querySelector<HTMLElement>('.aplayer');
   if (!container) throw new TypeError('APlayer requires a container element.');
+  // Component wrappers often forward unset props as undefined; those must not replace defaults.
+  const provided: Options = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  );
   const options: PlayerOptions = {
     mini: input.narrow || input.fixed || false,
     fixed: false,
@@ -30,7 +34,7 @@ export default function handleOptions(input: Options = {}): PlayerOptions {
     listFolded: Boolean(input.fixed),
     listMaxHeight: input.listmaxheight || '250px',
     storageName: 'aplayer-setting',
-    ...input,
+    ...provided,
     container,
     audio: normalizeTracks(input.audio ?? input.music),
   };

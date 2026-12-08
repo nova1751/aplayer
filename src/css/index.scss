@@ -358,6 +358,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                 margin: 0 0 0 5px;
                 padding: 4px 0;
                 cursor: pointer !important;
+                touch-action: none;
                 flex: 1;
 
                 &:hover {
@@ -465,6 +466,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
 
                 .aplayer-volume-bar-wrap {
                     position: absolute;
+                    touch-action: none;
                     bottom: 15px;
                     right: -3px;
                     width: 25px;

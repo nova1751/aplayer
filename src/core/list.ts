@@ -175,7 +175,9 @@ class List {
       const audio = this.audios[this.index];
 
       // set html
-      this.player.template.pic.style.backgroundImage = audio.cover ? `url('${audio.cover}')` : '';
+      this.player.template.pic.style.backgroundImage = audio.cover
+        ? `url(${JSON.stringify(audio.cover)})`
+        : '';
       this.player.theme(
         this.audios[this.index].theme || this.player.options.theme,
         this.index,

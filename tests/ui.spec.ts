@@ -84,9 +84,11 @@ test('subscriptions detach independently and unmount releases active drags', asy
     p.seek = () => {
       seeks++;
     };
-    p.template.barWrap.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    p.template.barWrap.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, isPrimary: true }),
+    );
     p.destroy();
-    document.dispatchEvent(new MouseEvent('mouseup', { clientX: 0 }));
+    document.dispatchEvent(new PointerEvent('pointerup', { clientX: 0 }));
     return { seen, seeks };
   });
   expect(result).toEqual({ seen: [1, 1, 0], seeks: 0 });

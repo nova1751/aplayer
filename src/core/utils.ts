@@ -13,10 +13,6 @@ const utils = {
 
   isMobile: isMobile,
 
-  nameMap: isMobile
-    ? ({ dragStart: 'touchstart', dragMove: 'touchmove', dragEnd: 'touchend' } as const)
-    : ({ dragStart: 'mousedown', dragMove: 'mousemove', dragEnd: 'mouseup' } as const),
-
   /**
    * get random order, using Fisher–Yates shuffle
    */

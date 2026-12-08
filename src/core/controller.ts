@@ -1,7 +1,13 @@
 import type APlayer from './player.js';
-type DragEvent = MouseEvent | TouchEvent;
 import utils from './utils.js';
 import Icons from './icons.js';
+
+interface DragHandlers {
+  start?: () => void;
+  move: (event: PointerEvent) => void;
+  /** Also runs when the browser takes over the gesture; only a release commits the value. */
+  end: (event: PointerEvent, released: boolean) => void;
+}
 
 class Controller {
   private readonly listeners: AbortController;
@@ -27,6 +33,33 @@ class Controller {
     this.listeners.abort();
   }
 
+  private bindDrag(target: HTMLElement, { start, move, end }: DragHandlers) {
+    let active: AbortController | undefined;
+    target.addEventListener('pointerdown', (down) => {
+      if (active || !down.isPrimary || down.button !== 0) return;
+      const drag = new AbortController();
+      active = drag;
+      const { signal } = drag;
+      this.listeners.signal.addEventListener('abort', () => drag.abort(), { signal });
+      const finish = (event: PointerEvent) => {
+        if (event.pointerId !== down.pointerId) return;
+        drag.abort();
+        active = undefined;
+        end(event, event.type === 'pointerup');
+      };
+      start?.();
+      document.addEventListener(
+        'pointermove',
+        (event) => {
+          if (event.pointerId === down.pointerId) move(event);
+        },
+        { signal },
+      );
+      document.addEventListener('pointerup', finish, { signal });
+      document.addEventListener('pointercancel', finish, { signal });
+    });
+  }
+
   initPlayButton() {
     this.player.template.pic.addEventListener('click', () => {
       this.player.toggle();
@@ -35,10 +68,9 @@ class Controller {
 
   initPlayBar() {
     const bar = this.player.template.barWrap;
-    const fraction = (event: DragEvent) => {
-      const x = 'changedTouches' in event ? event.changedTouches[0].clientX : event.clientX;
+    const fraction = (event: PointerEvent) => {
       const rect = bar.getBoundingClientRect();
-      return rect.width ? Math.min(1, Math.max(0, (x - rect.left) / rect.width)) : 0;
+      return rect.width ? Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)) : 0;
     };
     bar.addEventListener('keydown', (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -68,28 +100,23 @@ class Controller {
       this.player.seek(target);
     });
 
-    const thumbMove = (event: DragEvent) => {
-      const percentage = fraction(event);
-      const time = percentage * this.player.duration;
-      this.player.bar.set('played', percentage, 'width');
-      this.player.lrc?.update(time);
-      this.player.template.ptime.textContent = utils.secondToTime(time);
-      this.player.template.updateSeekPosition(time, this.player.duration);
+    const preview = (time: number) => {
+      const { player } = this;
+      player.bar.set('played', time / player.duration, 'width');
+      player.lrc?.update(time);
+      player.template.ptime.textContent = utils.secondToTime(time);
+      player.template.updateSeekPosition(time, player.duration);
     };
-
-    const thumbUp = (e: DragEvent) => {
-      document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
-      document.removeEventListener(utils.nameMap.dragMove, thumbMove);
-      this.player.seek(fraction(e) * this.player.duration);
-      this.player.disableTimeupdate = false;
-    };
-
-    this.player.template.barWrap.addEventListener(utils.nameMap.dragStart, () => {
-      this.player.disableTimeupdate = true;
-      document.addEventListener(utils.nameMap.dragMove, thumbMove, {
-        signal: this.listeners.signal,
-      });
-      document.addEventListener(utils.nameMap.dragEnd, thumbUp, { signal: this.listeners.signal });
+    this.bindDrag(bar, {
+      start: () => {
+        this.player.disableTimeupdate = true;
+      },
+      move: (event) => preview(fraction(event) * this.player.duration),
+      end: (event, released) => {
+        this.player.disableTimeupdate = false;
+        if (released) this.player.seek(fraction(event) * this.player.duration);
+        else preview(this.player.audio.currentTime);
+      },
     });
   }
 
@@ -106,25 +133,18 @@ class Controller {
       }
     });
 
-    const thumbMove = (e: DragEvent) => {
-      const y = 'changedTouches' in e ? e.changedTouches[0].clientY : e.clientY;
-      const rect = this.player.template.volumeBar.getBoundingClientRect();
-      if (rect.height) this.player.volume(1 - (y - rect.top) / rect.height);
+    const { volumeBar, volumeBarWrap } = this.player.template;
+    const setVolume = (event: PointerEvent) => {
+      const rect = volumeBar.getBoundingClientRect();
+      if (rect.height) this.player.volume(1 - (event.clientY - rect.top) / rect.height);
     };
-
-    const thumbUp = (e: DragEvent) => {
-      this.player.template.volumeBarWrap.classList.remove('aplayer-volume-bar-wrap-active');
-      document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
-      document.removeEventListener(utils.nameMap.dragMove, thumbMove);
-      thumbMove(e);
-    };
-
-    this.player.template.volumeBarWrap.addEventListener(utils.nameMap.dragStart, () => {
-      this.player.template.volumeBarWrap.classList.add('aplayer-volume-bar-wrap-active');
-      document.addEventListener(utils.nameMap.dragMove, thumbMove, {
-        signal: this.listeners.signal,
-      });
-      document.addEventListener(utils.nameMap.dragEnd, thumbUp, { signal: this.listeners.signal });
+    this.bindDrag(volumeBarWrap, {
+      start: () => volumeBarWrap.classList.add('aplayer-volume-bar-wrap-active'),
+      move: setVolume,
+      end: (event, released) => {
+        volumeBarWrap.classList.remove('aplayer-volume-bar-wrap-active');
+        if (released) setVolume(event);
+      },
     });
   }
 
