@@ -1,0 +1,27 @@
+name: macOS Media Session acceptance
+on:
+  push:
+    branches: [qa/macos-media-session-v140]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: macos-15
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [safari, chrome]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile && pnpm run build
+      - name: Exercise the native browser and macOS media keys
+        run: |
+          swiftc qa/media-key.swift -o "$RUNNER_TEMP/media-key"
+          if [ "${{ matrix.browser }}" = safari ]; then sudo safaridriver --enable; fi
+          python3 qa/macos.py "${{ matrix.browser }}" "$RUNNER_TEMP/media-key"
