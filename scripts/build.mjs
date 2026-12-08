@@ -1,29 +1,16 @@
 import { build } from 'esbuild';
 import { compile } from 'sass';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import precompile from 'art-template/lib/precompile.js';
 
 const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-const templates = {
-  name: 'aplayer-templates',
-  setup(builder) {
-    builder.onLoad({ filter: /\.art$/ }, async ({ path }) => ({
-      contents: precompile({ filename: path, source: await readFile(path, 'utf8'), minimize: false }).toString(),
-      loader: 'js',
-      resolveDir: dirname(path),
-    }));
-  },
-};
 const options = {
   entryPoints: ['src/js/player.js'],
   bundle: true,
   platform: 'browser',
   target: 'es2020',
-  loader: { '.svg': 'text' },
-  plugins: [templates],
+  loader: { '.svg': 'text', '.html': 'text' },
   define: { APLAYER_VERSION: JSON.stringify(pkg.version) },
-  banner: { js: '/*! @nova1751/aplayer | APlayer by DIYgod | MIT | see LICENSE and licenses/ */' },
+  banner: { js: '/*! @nova1751/aplayer | APlayer by DIYgod | MIT | see LICENSE */' },
 };
 const declarations = await readFile('src/aplayer.d.ts', 'utf8');
 await mkdir('dist', { recursive: true });

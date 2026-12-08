@@ -1,6 +1,6 @@
 {
   "name": "@nova1751/aplayer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "APlayer with optional sample-accurate gapless album playback using Web Audio",
   "license": "MIT",
   "repository": {
@@ -42,7 +42,6 @@
   },
   "files": [
     "dist",
-    "licenses",
     "LICENSE",
     "README.md"
   ],
@@ -58,7 +57,6 @@
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",
-    "art-template": "4.13.4",
     "esbuild": "0.28.2",
     "sass": "1.108.2",
     "typescript": "6.0.3"

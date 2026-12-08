@@ -9,7 +9,7 @@ class Events {
             'timeupdate', 'volumechange', 'waiting'
         ];
         this.playerEvents = [
-            'destroy',
+            'destroy', 'trackchange',
             'listshow', 'listhide', 'listadd', 'listremove', 'listswitch', 'listclear',
             'noticeshow', 'noticehide',
             'lrcshow', 'lrchide',

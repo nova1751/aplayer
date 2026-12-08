@@ -1,3 +1,0 @@
-{{ if options.fixed }}{{ include './playlist.art' $data }}{{ /if }}
-{{ include './player-body.art' $data }}
-{{ if options.fixed }}{{ include './lyrics-panel.art' }}{{ else }}{{ include './playlist.art' $data }}{{ /if }}

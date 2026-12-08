@@ -5,6 +5,7 @@ declare class APlayer {
   readonly audio: APlayer.MediaClock;
   readonly paused: boolean;
   readonly duration: number;
+  readonly currentTrack: APlayer.Track | null;
   readonly list: {
     readonly index: number;
     readonly audios: APlayer.Track[];
@@ -61,7 +62,7 @@ declare namespace APlayer {
     listFolded?: boolean;
     listMaxHeight?: string;
     storageName?: string;
-    customAudioType?: Record<string, (audio: HTMLAudioElement, track: Track, player: APlayer) => void>;
+    customAudioType?: Record<string, (audio: HTMLAudioElement, track: Track, player: APlayer, signal: AbortSignal) => void | Promise<void>>;
   }
 
   /** Interface shared by the native element and the Web Audio transport. */
@@ -90,6 +91,7 @@ declare namespace APlayer {
   type Events = Record<MediaEvent, Event> &
     Record<'destroy' | 'listshow' | 'listhide' | 'listclear' | 'noticehide' | 'lrcshow' | 'lrchide', void> & {
       listswitch: { index: number };
+      trackchange: { index: number; track: Track } | { index: null; track: null };
       listadd: { audios: Track | Track[] };
       listremove: { index: number };
       noticeshow: { text: string };

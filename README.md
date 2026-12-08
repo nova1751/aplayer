@@ -36,18 +36,24 @@ const player = new APlayer({
 
 ## UI 与站点接入
 
-内嵌和固定播放器共用 `src/template/player-body.art`。布局顺序由 `player.art` 决定，歌单和歌词各有一份模板。交互在 `src/js/controller.js`，播放顺序由 `player.js` 决定，解码和声音调度在 `album-audio.ts`。修改按钮或修复接缝时可以分别测试。
+内嵌和固定播放器共用静态模板 `src/template/player.html`。歌单和歌词使用浏览器 DOM API 构建，内容作为文本渲染。交互在 `src/js/controller.js`，播放顺序由 `player.js` 决定，解码和声音调度在 `album-audio.ts`。修改按钮或修复接缝时可以分别测试。
 
 核心沿用原生按钮和 `aplayer-*` 样式接口。播放和切歌按钮支持 Enter / 空格，进度条获得焦点后可用方向键前后移动 5 秒，也可用 Home / End 定位。博客和主页都可以加载同一个包。Vue 或 React 页面可以在挂载后创建实例，在卸载时销毁；站点可以自行选择组件库和皮肤。
 
 ```js
-const unsubscribe = player.on('listswitch', ({ index }) => {
-  // listswitch 沿用上游时序，index 是即将选中的曲目。
-  renderTrack(player.list.audios[index]);
+renderTrack(player.currentTrack);
+const unsubscribe = player.on('trackchange', ({ track }) => {
+  renderTrack(track); // 切歌已完成，清空列表时为 null。
 });
 unsubscribe();    // 释放这个订阅
 player.destroy(); // 页面卸载时释放音频、定时器和交互监听
 ```
+
+## 从 APlayer 1.10.1 迁移
+
+保留 `new APlayer(options)`、旧字段别名、列表方法和 `aplayer-*` 皮肤类。播放器复制传入的配置和曲目。更新列表请使用 `player.list` 的方法。`notice(text)` 按纯文本显示。销毁后可用同一容器切换内嵌和固定布局。
+
+`lrcType: 3` 在切歌、清空和销毁时取消未完成的歌词请求。内置歌词解析支持多时间戳和毫秒 `[offset:]`。自定义音源处理器可以返回 Promise，第四个参数是 AbortSignal。异步取得真实地址后，先检查 `signal.aborted` 再设置 `audio.src`。播放器会等待处理器完成后开始播放。
 
 ## 开发和发布
 
@@ -59,4 +65,4 @@ player.destroy(); // 页面卸载时释放音频、定时器和交互监听
 
 ## 许可
 
-APlayer 原作由 DIYgod 发布，使用 MIT 许可证。本包从上游标签 v1.10.1 衍生，独立维护和编号。art-template 的运行时许可证位于 `licenses/`。[上游源码](https://github.com/DIYgod/APlayer/tree/v1.10.1)
+APlayer 原作由 DIYgod 发布，使用 MIT 许可证。本包从上游标签 v1.10.1 衍生，独立维护和编号。[上游源码](https://github.com/DIYgod/APlayer/tree/v1.10.1)

@@ -1,12 +1,11 @@
 import Icons from './icons';
 import utils from './utils';
-import tplPlayer from '../template/player.art';
+import playerMarkup from '../template/player.html';
 
 class Template {
     constructor (options) {
         this.container = options.container;
         this.options = options.options;
-        this.randomOrder = options.randomOrder;
         this.init();
     }
 
@@ -29,22 +28,7 @@ class Template {
     }
 
     init () {
-        let cover = '';
-        if (this.options.audio.length) {
-            if (this.options.order === 'random') {
-                cover = this.options.audio[this.randomOrder[0]].cover;
-            }
-            else {
-                cover = this.options.audio[0].cover;
-            }
-        }
-
-        this.container.innerHTML = tplPlayer({
-            options: this.options,
-            icons: Icons,
-            cover: cover,
-            getObject: (obj) => obj,
-        });
+        this.container.innerHTML = playerMarkup;
 
         this.lrc = this.container.querySelector('.aplayer-lrc-contents');
         this.lrcWrap = this.container.querySelector('.aplayer-lrc');
@@ -77,6 +61,43 @@ class Template {
         this.skipForwardButton = this.container.querySelector('.aplayer-icon-forward');
         this.skipPlayButton = this.container.querySelector('.aplayer-icon-play');
         this.lrcButton = this.container.querySelector('.aplayer-icon-lrc');
+
+        for (const element of this.container.querySelectorAll('[data-icon]')) {
+            element.innerHTML = Icons[element.dataset.icon];
+        }
+        this.order.innerHTML = this.options.order === 'random' ? Icons.orderRandom : Icons.orderList;
+        this.loop.innerHTML = { one: Icons.loopOne, all: Icons.loopAll, none: Icons.loopNone }[this.options.loop];
+        if (this.options.fixed) {
+            this.body.before(this.list);
+            this.body.after(this.lrcWrap);
+            this.info.style.display = 'none';
+        }
+        this.list.classList.toggle('aplayer-list-hide', Boolean(this.options.listFolded));
+        this.list.style.maxHeight = this.listOl.style.maxHeight = this.options.listMaxHeight || '';
+        this.pic.style.backgroundColor = this.options.theme;
+        for (const element of [this.played, this.thumb, this.volume]) element.style.background = this.options.theme;
+        this.appendTracks(this.options.audio);
+    }
+
+    appendTracks (tracks) {
+        const fragment = document.createDocumentFragment();
+        const start = this.listOl.children.length;
+        tracks.forEach((track, index) => {
+            const row = document.createElement('li');
+            for (const field of ['cur', 'index', 'title', 'author']) {
+                const span = document.createElement('span');
+                span.className = 'aplayer-list-' + field;
+                row.append(span);
+            }
+            const [marker, number, title, author] = row.children;
+            marker.style.backgroundColor = track.theme || this.options.theme;
+            number.textContent = String(start + index + 1);
+            title.textContent = track.name;
+            author.textContent = track.artist;
+            fragment.append(row);
+        });
+        this.listOl.append(fragment);
+        this.listCurs = this.listOl.querySelectorAll('.aplayer-list-cur');
     }
 }
 

@@ -128,6 +128,7 @@ export class AlbumAudio extends EventTarget {
     if (!t || this.playing) return;
     this.playing = true;
     this.emit('play');
+    if (!t.buffer) this.emit('waiting');
     try {
       if (!this.ctx) {
         this.ctx = new AudioContext({ sampleRate: this.sampleRate });

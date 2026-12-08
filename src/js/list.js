@@ -1,4 +1,4 @@
-import tplListItem from '../template/list-item.art';
+import { normalizeTracks } from './options';
 import utils from './utils';
 
 class List {
@@ -12,14 +12,10 @@ class List {
 
     bindEvents () {
         this.player.template.list.addEventListener('click', (e) => {
-            let target;
-            if (e.target.tagName.toUpperCase() === 'LI') {
-                target = e.target;
-            }
-            else {
-                target = e.target.parentElement;
-            }
-            const audioIndex = parseInt(target.getElementsByClassName('aplayer-list-index')[0].innerHTML) - 1;
+            const row = e.target.closest('li');
+            const list = this.player.template.listOl;
+            if (!row || row.parentElement !== list) return;
+            const audioIndex = Array.prototype.indexOf.call(list.children, row);
             if (audioIndex !== this.index) {
                 this.switch(audioIndex);
                 this.player.play();
@@ -73,38 +69,19 @@ class List {
             audios: audios,
         });
 
-        if (Object.prototype.toString.call(audios) !== '[object Array]') {
-            audios = [audios];
-        }
-        audios.map((item) => {
-            item.name = item.name || item.title || 'Audio name';
-            item.artist = item.artist || item.author || 'Audio artist';
-            item.cover = item.cover || item.pic;
-            item.type = item.type || 'normal';
-            return item;
-        });
-
+        audios = normalizeTracks(audios);
         if (!audios.length) return;
         const wasSingle = !(this.audios.length > 1);
         const wasEmpty = this.audios.length === 0;
 
-        this.player.template.listOl.innerHTML += tplListItem({
-            theme: this.player.options.theme,
-            audio: audios,
-            index: this.audios.length + 1
-        });
-
-        this.audios = this.audios.concat(audios);
+        this.player.template.appendTracks(audios);
+        this.audios.push(...audios);
 
         if (wasSingle && this.audios.length > 1) {
             this.player.container.classList.add('aplayer-withlist');
         }
 
         this.player.randomOrder = utils.randomOrder(this.audios.length);
-        this.player.template.listCurs = this.player.container.querySelectorAll('.aplayer-list-cur');
-
-        this.player.template.listCurs[this.audios.length - 1].style.backgroundColor = audios.theme || this.player.options.theme;
-
         if (wasEmpty) {
             if (this.player.options.order === 'random') {
                 this.switch(this.player.randomOrder[0]);
@@ -124,10 +101,10 @@ class List {
             if (this.audios.length > 1) {
                 const list = this.player.container.querySelectorAll('.aplayer-list li');
                 list[index].remove();
+                this.player.template.listCurs = this.player.template.listOl.querySelectorAll('.aplayer-list-cur');
 
                 this.audios.splice(index, 1);
                 this.player.randomOrder = this.player.randomOrder.filter((i) => i !== index).map((i) => i > index ? i - 1 : i);
-                this.player.lrc && this.player.lrc.remove(index);
 
                 if (index === this.index) {
                     if (this.audios[index]) {
@@ -139,6 +116,7 @@ class List {
                 }
                 if (this.index > index) {
                     this.index--;
+                    this.notifyTrackChange();
                 }
 
                 for (let i = index; i < list.length; i++) {
@@ -148,7 +126,6 @@ class List {
                     this.player.container.classList.remove('aplayer-withlist');
                 }
 
-                this.player.template.listCurs = this.player.container.querySelectorAll('.aplayer-list-cur');
             }
             else {
                 this.clear();
@@ -186,11 +163,14 @@ class List {
             this.player.lrc && this.player.lrc.switch(this.index);
             this.player.lrc && this.player.lrc.update(0);
 
-            // set duration time
-            if (this.player.duration !== 1) {           // compatibility: Android browsers will output 1 at first
-                this.player.template.dtime.innerHTML = utils.secondToTime(this.player.duration);
-            }
+            this.player.template.dtime.textContent = utils.secondToTime(this.player.duration);
+            this.notifyTrackChange();
         }
+    }
+
+    notifyTrackChange () {
+        const track = this.player.currentTrack;
+        this.player.events.trigger('trackchange', { index: track ? this.index : null, track });
     }
 
     clear () {
@@ -198,16 +178,32 @@ class List {
         this.index = 0;
         this.player.container.classList.remove('aplayer-withlist');
         this.player.pause();
-        this.audios = [];
+        this.player.cancelCustomSource();
+        this.audios.length = 0;
+        this.player.randomOrder = [];
         this.player.lrc && this.player.lrc.clear();
-        this.player.audio.src = '';
-        this.player.template.listOl.innerHTML = '';
+        if (this.player.hls) {
+            this.player.hls.destroy();
+            this.player.hls = null;
+        }
+        if (this.player.audio === this.player.nativeAudio) {
+            this.player.audio.removeAttribute('src');
+            this.player.audio.load();
+        } else {
+            this.player.audio.src = '';
+        }
+        this.player.template.listOl.replaceChildren();
+        this.player.template.listCurs = [];
+        this.player.bar.set('played', 0, 'width');
+        this.player.template.updateSeekPosition(0, 0);
+        this.player.template.ptime.textContent = utils.secondToTime(0);
         this.player.template.pic.style.backgroundImage = '';
         this.player.theme(this.player.options.theme, this.index, false);
         this.player.template.title.innerHTML = 'No audio';
         this.player.template.author.innerHTML = '';
         this.player.bar.set('loaded', 0, 'width');
-        this.player.template.dtime.innerHTML = utils.secondToTime(0);
+        this.player.template.dtime.textContent = utils.secondToTime(0);
+        this.notifyTrackChange();
     }
 }
 

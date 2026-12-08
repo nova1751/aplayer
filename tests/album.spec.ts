@@ -36,18 +36,23 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
       class Tap extends AudioWorkletProcessor {
         constructor() {
           super();
-          this.start = Infinity;
+          this.written = 0;
+          this.started = false;
           this.actual = new Float32Array(${total}).fill(NaN);
           this.control = new Float32Array(${total}).fill(NaN);
-          this.port.onmessage = ({data}) => { this.start = data; };
         }
-        process(inputs) {
-          const offset = currentFrame - this.start;
-          for (let i = Math.max(0, -offset); i < 128 && offset + i < ${total}; i++) {
-            this.actual[offset + i] = inputs[0][0]?.[i] ?? 0;
-            this.control[offset + i] = inputs[1][0]?.[i] ?? 0;
+        process(inputs, outputs) {
+          for (let i = 0; i < outputs[0][0].length && this.written < ${total}; i++) {
+            const actual = inputs[0][0]?.[i] ?? 0;
+            const control = inputs[1][0]?.[i] ?? 0;
+            // The fixture starts at a nonzero sample. Capture the first sound on
+            // either input, including any output that precedes the reference.
+            if (!this.started && actual === 0 && control === 0) continue;
+            this.started = true;
+            this.actual[this.written] = actual;
+            this.control[this.written++] = control;
           }
-          if (offset + 128 < ${total}) return true;
+          if (this.written < ${total}) return true;
           this.port.postMessage([this.actual, this.control], [this.actual.buffer, this.control.buffer]);
           return false;
         }
@@ -57,8 +62,7 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
     const Original = window.AudioContext;
     window.AudioContext = class extends Original {
       private connected?: Promise<void>;
-      private tap?: AudioWorkletNode;
-      private referenceStarted = false;
+      private reference?: AudioBufferSourceNode;
       constructor(options?: AudioContextOptions) { super({ sampleRate: 48000, ...options }); }
       override createGain() {
         const gain = super.createGain();
@@ -67,7 +71,9 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
           tap.port.onmessage = ({ data }) => Object.assign(window, { rendered: data });
           gain.connect(tap, 0, 0);
           tap.connect(this.destination);
-          this.tap = tap;
+          this.reference = super.createBufferSource();
+          this.reference.buffer = (window as Window & { master?: AudioBuffer }).master!;
+          this.reference.connect(tap, 0, 1);
         });
         return gain;
       }
@@ -75,13 +81,9 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
         const node = super.createBufferSource();
         const start = node.start.bind(node);
         node.start = (when = 0, offset = 0) => {
-          if (!this.referenceStarted) {
-            this.referenceStarted = true;
-            const whole = super.createBufferSource();
-            whole.buffer = (window as Window & { master?: AudioBuffer }).master!;
-            whole.connect(this.tap!, 0, 1);
-            this.tap!.port.postMessage(Math.round(when * this.sampleRate));
-            whole.start(when, offset);
+          if (this.reference) {
+            this.reference.start(when, offset);
+            this.reference = undefined;
           }
           start(when, offset);
         };

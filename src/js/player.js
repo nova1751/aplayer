@@ -8,11 +8,12 @@ import Bar from './bar';
 import Storage from './storage';
 import Lrc from './lrc';
 import Controller from './controller';
-import Timer from './timer';
 import Events from './events';
 import List from './list';
 
-const instances = [];
+const instances = new Set();
+const playerClasses = ['aplayer', 'aplayer-withlrc', 'aplayer-withlist', 'aplayer-mobile',
+    'aplayer-arrow', 'aplayer-fixed', 'aplayer-narrow', 'aplayer-loading'];
 
 class APlayer {
 
@@ -26,7 +27,9 @@ class APlayer {
         this.options = handleOption(options);
         this.container = this.options.container;
         this.paused = true;
-        this.playedPromise = Promise.resolve();
+        this.originalClasses = new Set(this.container.classList);
+        this.mediaListeners = new AbortController();
+        this.playRevision = 0;
         this.mode = 'normal';
 
         this.randomOrder = utils.randomOrder(this.options.audio.length);
@@ -47,12 +50,11 @@ class APlayer {
         }
 
         // save lrc
-        this.container = this.options.container;
         if (this.options.lrcType === 2 || this.options.lrcType === true) {
             const lrcEle = this.container.getElementsByClassName('aplayer-lrc-content');
             for (let i = 0; i < lrcEle.length; i++) {
                 if (this.options.audio[i]) {
-                    this.options.audio[i].lrc = lrcEle[i].innerHTML;
+                    this.options.audio[i].lrc = lrcEle[i].textContent;
                 }
             }
         }
@@ -60,7 +62,6 @@ class APlayer {
         this.template = new Template({
             container: this.container,
             options: this.options,
-            randomOrder: this.randomOrder,
         });
 
         if (this.options.fixed) {
@@ -86,7 +87,6 @@ class APlayer {
         this.storage = new Storage(this);
         this.bar = new Bar(this.template);
         this.controller = new Controller(this);
-        this.timer = new Timer(this);
         this.list = new List(this);
 
         this.initAudio();
@@ -99,11 +99,11 @@ class APlayer {
         }
 
         // autoplay
+        instances.add(this);
         if (this.options.autoplay) {
             this.play();
         }
 
-        instances.push(this);
     }
 
     initAudio () {
@@ -117,7 +117,7 @@ class APlayer {
             for (const name of this.events.audioEvents) {
                 media.addEventListener(name, (event) => {
                     if (this.audio === media && !this.destroyed) this.events.trigger(name, event);
-                });
+                }, { signal: this.mediaListeners.signal });
             }
         }
 
@@ -137,6 +137,11 @@ class APlayer {
             }
         });
 
+        this.on('waiting', () => this.container.classList.toggle('aplayer-loading', !this.paused));
+        for (const event of ['playing', 'emptied', 'error']) {
+            this.on(event, () => this.container.classList.remove('aplayer-loading'));
+        }
+
         this.on('timeupdate', () => {
             if (!this.disableTimeupdate) {
                 this.bar.set('played', this.audio.currentTime / this.duration, 'width');
@@ -152,9 +157,7 @@ class APlayer {
         // show audio time: the metadata has loaded or changed
         this.on('durationchange', () => {
             this.template.updateSeekPosition(this.audio.currentTime, this.duration);
-            if (this.duration !== 1) {           // compatibility: Android browsers will output 1 at first
-                this.template.dtime.innerHTML = utils.secondToTime(this.duration);
-            }
+            this.template.dtime.textContent = utils.secondToTime(this.duration);
         });
 
         // show audio loaded bar: to inform interested parties of progress downloading the media
@@ -166,13 +169,11 @@ class APlayer {
         // audio download error: an error occurs
         let skipTime;
         this.on('error', () => {
+            clearTimeout(skipTime);
             if (this.list.audios.length > 1) {
                 this.notice('An audio error has occurred, player will skip forward in 2 seconds.');
                 skipTime = setTimeout(() => {
                     this.skipForward();
-                    if (!this.paused) {
-                        this.play();
-                    }
                 }, 2000);
             }
             else if (this.list.audios.length === 1) {
@@ -180,9 +181,7 @@ class APlayer {
             }
         });
         this.on('destroy', () => clearTimeout(skipTime));
-        this.events.on('listswitch', () => {
-            skipTime && clearTimeout(skipTime);
-        });
+        for (const event of ['listswitch', 'listclear']) this.on(event, () => clearTimeout(skipTime));
 
         this.on('ended', () => {
             if (!this.list.audios.length) return;
@@ -221,7 +220,40 @@ class APlayer {
         if (this.isAlbumFile(track)) return track.url;
     }
 
+    cancelCustomSource () {
+        this.customRequest?.abort();
+        this.customRequest = null;
+        this.customReady = null;
+    }
+
+    loadCustom (handler, track) {
+        if (this.nativeAudio.hasAttribute('src')) {
+            this.nativeAudio.removeAttribute('src');
+            this.nativeAudio.load();
+        }
+        const request = this.customRequest = new AbortController();
+        const fail = (error) => {
+            if (request.signal.aborted) return;
+            this.events.trigger('error', new Event('error'));
+            console.warn(error);
+        };
+        try {
+            const result = handler(this.nativeAudio, track, this, request.signal);
+            if (result && typeof result.then === 'function') {
+                const ready = Promise.resolve(result);
+                this.customReady = ready;
+                ready.then(() => {
+                    if (!request.signal.aborted) this.customReady = null;
+                }, fail);
+            }
+        } catch (error) {
+            fail(error);
+        }
+    }
+
     setAudio (audio) {
+        ++this.playRevision;
+        this.cancelCustomSource();
         if (this.hls) {
             this.hls.destroy();
             this.hls = null;
@@ -248,8 +280,8 @@ class APlayer {
 
         let type = audio.type;
         if (this.options.customAudioType && this.options.customAudioType[type]) {
-            if (Object.prototype.toString.call(this.options.customAudioType[type]) === '[object Function]') {
-                this.options.customAudioType[type](this.audio, audio, this);
+            if (typeof this.options.customAudioType[type] === 'function') {
+                this.loadCustom(this.options.customAudioType[type], audio);
             }
             else {
                 console.error(`Illegal customType: ${type}`);
@@ -286,7 +318,7 @@ class APlayer {
         if (!this.paused) this.play();
     }
 
-    theme (color = this.list.audios[this.list.index].theme || this.options.theme, index = this.list.index, isReset = true) {
+    theme (color = this.list.audios[this.list.index]?.theme || this.options.theme, index = this.list.index, isReset = true) {
         if (isReset) {
             this.list.audios[index] && (this.list.audios[index].theme = color);
         }
@@ -300,12 +332,17 @@ class APlayer {
     }
 
     seek (time) {
+        if (!Number.isFinite(time)) return;
         time = Math.max(time, 0);
         time = Math.min(time, this.duration);
         this.audio.currentTime = time;
         this.template.updateSeekPosition(time, this.duration);
         this.bar.set('played', time / this.duration, 'width');
         this.template.ptime.innerHTML = utils.secondToTime(time);
+    }
+
+    get currentTrack () {
+        return this.list.audios[this.list.index] ?? null;
     }
 
     get duration () {
@@ -318,28 +355,32 @@ class APlayer {
             this.template.setPlaybackButton(true);
         }
 
-        this.timer.enable('loading');
-
         if (this.options.mutex) {
-            for (let i = 0; i < instances.length; i++) {
-                if (this !== instances[i]) {
-                    instances[i].pause();
-                }
+            for (const player of instances) {
+                if (player !== this) player.pause();
             }
         }
     }
 
     play () {
+        if (this.destroyed || !this.list.audios.length) return;
+        const revision = ++this.playRevision;
         this.setUIPlaying();
-
-        const playPromise = this.audio.play();
-        if (playPromise) {
-            playPromise.catch((e) => {
-                console.warn(e);
-                if (e.name === 'NotAllowedError') {
-                    this.setUIPaused();
-                }
-            });
+        const failed = (error) => {
+            if (this.playRevision !== revision) return;
+            this.setUIPaused();
+            if (error.name !== 'AbortError') console.warn(error);
+        };
+        try {
+            if (this.customReady) {
+                this.customReady.then(() => {
+                    if (this.playRevision === revision) return this.audio.play();
+                }).catch(failed);
+            } else {
+                this.audio.play()?.catch(failed);
+            }
+        } catch (error) {
+            failed(error);
         }
     }
 
@@ -351,10 +392,10 @@ class APlayer {
         }
 
         this.container.classList.remove('aplayer-loading');
-        this.timer.disable('loading');
     }
 
     pause () {
+        ++this.playRevision;
         this.setUIPaused();
         this.audio.pause();
     }
@@ -435,7 +476,10 @@ class APlayer {
     destroy () {
         if (this.destroyed) return;
         this.destroyed = true;
-        instances.splice(instances.indexOf(this), 1);
+        instances.delete(this);
+        this.mediaListeners.abort();
+        this.cancelCustomSource();
+        this.lrc?.clear();
         this.pause();
         this.container.innerHTML = '';
         this.hls?.destroy();
@@ -444,7 +488,7 @@ class APlayer {
         this.nativeAudio.load();
         clearTimeout(this.noticeTime);
         this.controller.destroy();
-        this.timer.destroy();
+        for (const name of playerClasses) this.container.classList.toggle(name, this.originalClasses.has(name));
         this.events.trigger('destroy');
         this.events.clear();
     }
@@ -460,7 +504,7 @@ class APlayer {
     }
 
     notice (text, time = 2000, opacity = 0.8) {
-        this.template.notice.innerHTML = text;
+        this.template.notice.textContent = text;
         this.template.notice.style.opacity = opacity;
         if (this.noticeTime) {
             clearTimeout(this.noticeTime);
