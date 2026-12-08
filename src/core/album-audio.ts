@@ -66,7 +66,9 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private current?: Track;
   private next?: Track;
   private native?: HTMLAudioElement;
+  private output?: HTMLAudioElement;
   private playing = false;
+  private playRevision = 0;
   private advancing = false;
   private tick?: number;
   private preloadTimer?: number;
@@ -77,6 +79,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     private nextUrl: () => string | undefined,
     private mediaEvents: readonly string[],
     private sampleRate?: number,
+    private systemControls = false,
   ) {
     super();
   }
@@ -89,6 +92,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     return this.current?.url ?? '';
   }
   set src(url: string) {
+    ++this.playRevision;
+    if (!url) this.output?.pause();
     // APlayer selects the successor synchronously in its ended handler. Adopt the
     // node already sounding on the render thread; a manual switch starts at zero.
     const candidate = this.next?.url === url ? this.next : undefined;
@@ -240,6 +245,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     if (this.native) return this.native.play();
     const t = this.current;
     if (!t || this.playing) return;
+    const revision = ++this.playRevision;
     this.playing = true;
     this.emit('play');
     if (!t.buffer) this.emit('waiting');
@@ -247,24 +253,43 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       if (!this.ctx) {
         this.ctx = new AudioContext({ sampleRate: this.sampleRate });
         this.gain = this.ctx.createGain();
-        this.gain.connect(this.ctx.destination);
+        // WebKit routes system next/previous commands through a media element.
+        // Feed it the actual, continuous mix. Both scheduled sources use one clock and one output.
+        if (
+          this.systemControls &&
+          navigator.mediaSession &&
+          'audioSession' in navigator &&
+          typeof this.ctx.createMediaStreamDestination === 'function'
+        ) {
+          const destination = this.ctx.createMediaStreamDestination();
+          this.output = new Audio();
+          this.output.srcObject = destination.stream;
+          this.gain.connect(destination);
+        } else {
+          this.gain.connect(this.ctx.destination);
+        }
         this.syncVolume();
       }
       const decoding = this.decode(t, this.ctx);
       // Awaited below. A blocked play leaves the decode running for the next attempt.
       decoding.catch(() => {});
       // Unlock on the user's gesture, before waiting for network or decode.
-      await this.unlock(this.ctx, t);
-      if (this.current !== t || !this.playing || this.native) return;
+      await Promise.all([this.unlock(this.ctx, revision), this.output?.play()]);
+      if (revision !== this.playRevision || !this.playing || this.native) return;
       await this.waitForBuffer(t, decoding);
-      if (this.current !== t || !this.playing || t.node || this.native) return;
+      if (revision !== this.playRevision || !this.playing || t.node || this.native) return;
       this.schedule(t);
       this.didStart();
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'NotAllowedError') throw error;
-      if (this.current !== t || !this.playing || this.native) return;
+      if (revision !== this.playRevision) return;
+      if (error instanceof DOMException && error.name === 'NotAllowedError') {
+        if (this.playing) this.pause();
+        throw error;
+      }
+      if (!this.playing || this.native) return;
       // Cross-origin media can still be playable by an ordinary audio element.
       t.request.abort();
+      this.output?.pause();
       const audio = new Audio();
       this.native = audio;
       for (const event of this.mediaEvents) {
@@ -291,7 +316,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       try {
         await audio.play();
       } catch (reason) {
-        if (this.native === audio && this.playing) {
+        if (this.native === audio && revision === this.playRevision && this.playing) {
           this.playing = false;
           this.emit('pause');
         }
@@ -304,7 +329,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
    * Browsers keep resume() pending, rather than rejecting it, while autoplay is blocked.
    * Report that like a media element would, so the player shows the play button again.
    */
-  private async unlock(ctx: AudioContext, t: Track) {
+  private async unlock(ctx: AudioContext, revision: number) {
     // After a user gesture, a slow audio device may take a while to open. Only a page
     // nobody has interacted with yet can be blocked, so only then give up waiting.
     if (navigator.userActivation?.hasBeenActive !== false) {
@@ -319,13 +344,15 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       }),
     ]);
     clearTimeout(timer);
-    if (ctx.state === 'running' || this.current !== t || !this.playing) return;
+    if (ctx.state === 'running' || revision !== this.playRevision || !this.playing) return;
     this.playing = false;
     this.emit('pause');
     throw new DOMException('Playback requires a user gesture.', 'NotAllowedError');
   }
 
   pause() {
+    ++this.playRevision;
+    this.output?.pause();
     clearTimeout(this.preloadTimer);
     if (this.next && !this.next.buffer) {
       release(this.next);
@@ -452,6 +479,12 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   destroy() {
     this.src = '';
+    if (this.output) {
+      const stream = this.output.srcObject as MediaStream;
+      for (const track of stream.getTracks()) track.stop();
+      this.output.srcObject = null;
+      this.output = undefined;
+    }
     if (this.ctx) void this.ctx.close().catch(() => {});
   }
 }

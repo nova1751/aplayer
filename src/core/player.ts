@@ -1,4 +1,5 @@
 import type * as API from '../types.js';
+import { connectMediaSession } from './media-session.js';
 import { AlbumAudio } from './album-audio.js';
 
 import utils from './utils.js';
@@ -129,6 +130,7 @@ class APlayer {
     this.list = new List(this);
 
     this.initAudio();
+    connectMediaSession(this);
     this.bindEvents();
     if (this.options.order === 'random') {
       this.list.switch(this.randomOrder[0]);
@@ -150,6 +152,7 @@ class APlayer {
         () => this.nextAlbumUrl(),
         this.events.audioEvents,
         typeof this.options.gapless === 'object' ? this.options.gapless.sampleRate : undefined,
+        this.options.mediaSession,
       );
     }
     for (const media of this.albumAudio

@@ -1,0 +1,223 @@
+import { expect, test, type Page } from '@playwright/test';
+
+type Probe = {
+  handlers: Map<MediaSessionAction, MediaSessionActionHandler>;
+  positions: (MediaPositionState | undefined)[];
+};
+declare global {
+  interface Window {
+    sessionProbe: Probe;
+    receiver: HTMLAudioElement;
+    mix: MediaStreamTrack;
+  }
+}
+
+async function mount(page: Page, gapless = false) {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate((gapless) => {
+    const handlers: Probe['handlers'] = new Map();
+    const positions: Probe['positions'] = [];
+    window.sessionProbe = { handlers, positions };
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        metadata: null,
+        playbackState: 'none',
+        setPositionState: (state?: MediaPositionState) => positions.push(state),
+        setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+          if (action === 'seekforward') throw new DOMException('Unsupported', 'NotSupportedError');
+          if (handler) handlers.set(action, handler);
+          else handlers.delete(action);
+        },
+      },
+    });
+    window.player = new window.APlayer({
+      gapless,
+      loop: 'none',
+      preload: 'none',
+      audio: ['First', 'Second'].map((name, i) => ({
+        name,
+        artist: 'Artist',
+        album: 'Record',
+        cover: '/art.jpg',
+        url: `/native-fallback.wav?track=${i}`,
+      })),
+      container: document.querySelector<HTMLElement>('#player')!,
+    });
+  }, gapless);
+}
+
+test('system metadata changes at the gapless boundary and controls use the playback clock', async ({
+  page,
+}) => {
+  await mount(page, true);
+  expect(await page.evaluate(() => navigator.mediaSession.metadata)).toBeNull();
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+  expect(
+    await page.evaluate(() => {
+      const m = navigator.mediaSession.metadata!;
+      return [m.title, m.artist, m.album, m.artwork[0]?.src];
+    }),
+  ).toEqual(['First', 'Artist', 'Record', 'http://127.0.0.1:4371/art.jpg']);
+  // Both recordings fit inside the prefetch window. The displayed title follows the audible track.
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Second');
+  const result = await page.evaluate(() => {
+    const p = window.player;
+    const { handlers, positions } = window.sessionProbe;
+    handlers.get('pause')!({ action: 'pause' });
+    handlers.get('seekto')!({ action: 'seekto', seekTime: 1.25 });
+    const count = positions.length;
+    p.audio.dispatchEvent(new Event('timeupdate'));
+    p.audio.dispatchEvent(new Event('timeupdate'));
+    return [
+      p.paused,
+      navigator.mediaSession.playbackState,
+      positions.at(-1)?.position,
+      count === positions.length,
+    ];
+  });
+  expect(result).toEqual([true, 'paused', 1.25, true]);
+  await page.evaluate(() =>
+    window.sessionProbe.handlers.get('previoustrack')!({ action: 'previoustrack' }),
+  );
+  expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('First');
+  await page.evaluate(() => window.sessionProbe.handlers.get('play')!({ action: 'play' }));
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+  await page.evaluate(() => window.player.audio.dispatchEvent(new Event('waiting')));
+  expect(await page.evaluate(() => navigator.mediaSession.playbackState)).toBe('paused');
+  await page.evaluate(() => window.player.audio.dispatchEvent(new Event('playing')));
+  expect(await page.evaluate(() => navigator.mediaSession.playbackState)).toBe('playing');
+});
+
+test('only the active player owns native media actions and destruction clears the session', async ({
+  page,
+}) => {
+  await mount(page);
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('First');
+  await page.evaluate(() => {
+    const div = document.createElement('div');
+    div.id = 'second';
+    document.body.append(div);
+    window.p = new window.APlayer({
+      container: div,
+      audio: { name: 'Other', url: '/native-fallback.wav' },
+    });
+  });
+  expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('First');
+  await page.locator('#second .aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Other');
+  await page.evaluate(() => window.player.destroy());
+  expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('Other');
+  await page.evaluate(() => window.sessionProbe.handlers.get('pause')!({ action: 'pause' }));
+  await expect.poll(() => page.evaluate(() => navigator.mediaSession.playbackState)).toBe('paused');
+  await page.evaluate(() => window.p.list.clear());
+  expect(
+    await page.evaluate(() => [
+      navigator.mediaSession.metadata,
+      navigator.mediaSession.playbackState,
+      window.sessionProbe.handlers.size,
+      window.sessionProbe.positions.at(-1) === undefined,
+    ]),
+  ).toEqual([null, 'none', 0, true]);
+});
+
+test('media session is optional and respects a host-managed session', async ({ page }) => {
+  await mount(page);
+  await page.evaluate(() => {
+    window.player.destroy();
+    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Host' });
+    window.p = new window.APlayer({
+      mediaSession: false,
+      container: document.querySelector<HTMLElement>('#player')!,
+      audio: { name: 'Private', url: '/native-fallback.wav' },
+    });
+  });
+  await page.locator('.aplayer-pic').click();
+  await expect.poll(() => page.evaluate(() => window.p.audio.currentTime)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('Host');
+  await page.evaluate(() => {
+    window.p.destroy();
+    Object.defineProperty(navigator, 'mediaSession', { configurable: true, value: undefined });
+    window.p = new window.APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      audio: { url: '/native-fallback.wav' },
+    });
+  });
+  await page.locator('.aplayer-pic').click();
+  await expect.poll(() => page.evaluate(() => window.p.audio.currentTime)).toBeGreaterThan(0);
+});
+
+test('the system media element carries one continuous mix and follows pause and teardown', async ({
+  page,
+}) => {
+  await mount(page, true);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'audioSession', {
+      configurable: true,
+      value: { type: 'auto' },
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject')!;
+    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+      ...descriptor,
+      set(value) {
+        descriptor.set!.call(this, value);
+        if (value instanceof MediaStream) {
+          Object.assign(window, { receiver: this, mix: value.getAudioTracks()[0] });
+        }
+      },
+    });
+  });
+  // Interrupt a pending receiver.play() and immediately start again on the same track.
+  await page.evaluate(() => {
+    document.querySelector('.aplayer-pic')!.addEventListener(
+      'click',
+      () => {
+        window.player.pause();
+        window.player.play();
+      },
+      { once: true },
+    );
+  });
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => [navigator.mediaSession.metadata?.title, window.player.audio.currentSrc]),
+    )
+    .toEqual(['First', '/native-fallback.wav?track=0']);
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Second');
+  const result = await page.evaluate(async () => {
+    const { receiver, mix } = window;
+    const category = (navigator as Navigator & { audioSession: { type: string } }).audioSession;
+    const audible = !receiver.paused && mix.readyState === 'live' && category.type === 'playback';
+    window.player.pause();
+    const paused = receiver.paused;
+    const resumed = new Promise<void>((resolve) => {
+      const off = window.player.on('playing', () => {
+        off();
+        resolve();
+      });
+    });
+    window.player.play();
+    await resumed;
+    const sameStream =
+      !receiver.paused && (receiver.srcObject as MediaStream).getAudioTracks()[0] === mix;
+    window.player.destroy();
+    return [audible, paused, sameStream, mix.readyState, receiver.srcObject, category.type];
+  });
+  expect(result).toEqual([true, true, true, 'ended', null, 'auto']);
+});
