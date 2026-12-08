@@ -1,0 +1,197 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const rate = 44100;
+// Off the 128-frame Web Audio render quantum and the MP3 frame boundary.
+const lengths = [28739, 33617, 41951];
+const signal = (frame: number) => (frame * 29 % 1801) - 900;
+
+function wav(first: number, frames: number) {
+  const data = Buffer.alloc(44 + frames * 2);
+  data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVEfmt ', 8);
+  data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22);
+  data.writeUInt32LE(rate, 24); data.writeUInt32LE(rate * 2, 28);
+  data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34);
+  data.write('data', 36); data.writeUInt32LE(frames * 2, 40);
+  for (let i = 0; i < frames; i++) data.writeInt16LE(signal(first + i), 44 + 2 * i);
+  return data;
+}
+
+async function testAlbum(page: Page, frames = lengths) {
+  const urls = frames.map((_, i) => `/test-album/track-${i}.wav`);
+  let offset = 0;
+  for (const [i, n] of frames.entries()) {
+    const body = wav(offset, n);
+    await page.route('**' + urls[i], (route) => route.fulfill({ body, contentType: 'audio/wav' }));
+    offset += n;
+  }
+  await page.goto('/');
+  await page.evaluate(async (urls) => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector('#player'), gapless: true, preload: 'none',
+      audio: urls.map((url, i) => ({ name: `Track ${i + 1}`, url })),
+    });
+    Object.assign(window, { player });
+  }, urls);
+  return page.locator('#player');
+}
+
+test('album renders both boundaries frame for frame through APlayer @mobile', async ({ page }) => {
+  const total = lengths.reduce((a, b) => a + b, 0);
+  // Render the unsplit recording on a second input of the same render clock.
+  // The worklet copies both signals, sends one message and outputs silence.
+  await page.addInitScript(({ rate, total }) => {
+    localStorage.setItem('aplayer-setting', '{"volume":1}');
+    const code = `
+      class Tap extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.start = Infinity;
+          this.actual = new Float32Array(${total}).fill(NaN);
+          this.control = new Float32Array(${total}).fill(NaN);
+          this.port.onmessage = ({data}) => { this.start = data; };
+        }
+        process(inputs) {
+          const offset = currentFrame - this.start;
+          for (let i = Math.max(0, -offset); i < 128 && offset + i < ${total}; i++) {
+            this.actual[offset + i] = inputs[0][0]?.[i] ?? 0;
+            this.control[offset + i] = inputs[1][0]?.[i] ?? 0;
+          }
+          if (offset + 128 < ${total}) return true;
+          this.port.postMessage([this.actual, this.control], [this.actual.buffer, this.control.buffer]);
+          return false;
+        }
+      }
+      registerProcessor('tap', Tap);`;
+    const tapModule = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    const Original = window.AudioContext;
+    window.AudioContext = class extends Original {
+      private connected?: Promise<void>;
+      private tap?: AudioWorkletNode;
+      private referenceStarted = false;
+      constructor() { super({ sampleRate: rate }); }
+      override createGain() {
+        const gain = super.createGain();
+        this.connected = this.audioWorklet.addModule(tapModule).then(() => {
+          const tap = new AudioWorkletNode(this, 'tap', { numberOfInputs: 2 });
+          tap.port.onmessage = ({ data }) => Object.assign(window, { rendered: data });
+          gain.connect(tap, 0, 0);
+          tap.connect(this.destination);
+          this.tap = tap;
+        });
+        return gain;
+      }
+      override createBufferSource() {
+        const node = super.createBufferSource();
+        const start = node.start.bind(node);
+        node.start = (when = 0, offset = 0) => {
+          if (!this.referenceStarted) {
+            this.referenceStarted = true;
+            const whole = super.createBufferSource();
+            whole.buffer = (window as Window & { master?: AudioBuffer }).master!;
+            whole.connect(this.tap!, 0, 1);
+            this.tap!.port.postMessage(Math.round(when * this.sampleRate));
+            whole.start(when, offset);
+          }
+          start(when, offset);
+        };
+        return node;
+      }
+      override async resume() { await Promise.all([super.resume(), this.connected]); }
+    };
+  }, { rate, total });
+  const album = await testAlbum(page);
+  await page.route('**/test-album/reference.wav', (route) =>
+    route.fulfill({ body: wav(0, total), contentType: 'audio/wav' }));
+  await page.evaluate(async (rate) => {
+    const whole = await (await fetch('/test-album/reference.wav')).arrayBuffer();
+    const master = await new OfflineAudioContext(1, 1, rate).decodeAudioData(whole);
+    Object.assign(window, { master });
+  }, rate);
+  await album.locator('.aplayer-button').click();
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 3');
+  await page.waitForFunction(() => 'rendered' in window);
+  const difference = await page.evaluate(() => {
+    const { rendered, master } = window as Window & { rendered?: Float32Array[]; master?: AudioBuffer };
+    const [actual, control] = rendered!;
+    const pcm = master!.getChannelData(0);
+    // Compare at the resolution of the 16-bit source (including its zero crossings).
+    const differs = (a: number, b: number) => !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) > 0.25 / 32768;
+    return {
+      splitVsWhole: actual!.findIndex((v, i) => differs(v, control![i]!)),
+      wholeVsSource: control!.findIndex((v, i) => differs(v, pcm[i]!)),
+    };
+  });
+  expect(difference).toEqual({ splitVsWhole: -1, wholeVsSource: -1 });
+});
+
+test('pausing cancels scheduled sound and a manual selection replaces the queue', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2, rate * 2]);
+  await album.locator('.aplayer-button').click();
+  await expect(album.locator('.aplayer-dtime')).toHaveText('00:02');
+  await album.locator('.aplayer-button').click();
+  await page.waitForTimeout(2300);
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 1');
+  await expect(album.locator('.aplayer-button')).toHaveClass(/aplayer-play/);
+  await album.locator('.aplayer-list li').nth(2).click();
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 3');
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 1', { timeout: 6000 });
+});
+
+test('an unreadable Web Audio source can still play as native media', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  // A provider can allow a media element while denying a cross-origin fetch.
+  await page.route('**/test-album/track-0.wav', (route) =>
+    route.request().resourceType() === 'fetch' ? route.abort('failed') : route.fallback());
+  const native = page.waitForRequest((req) => req.resourceType() === 'media' && req.url().endsWith('track-0.wav'));
+  await album.locator('.aplayer-button').click();
+  await native;
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+});
+
+test('changing loop mode replaces a prepared successor and stops at the end of the album', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  const second = page.waitForResponse((r) => r.url().endsWith('track-1.wav'));
+  await album.locator('.aplayer-button').click();
+  await second;
+  const loop = album.locator('.aplayer-icon-loop');
+  await loop.click(); // all → one
+  await page.waitForTimeout(2300);
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 1');
+  await loop.click(); // one → none
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+  await expect(album.locator('.aplayer-button')).toHaveClass(/aplayer-play/);
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 1');
+});
+
+test('classic script exposes a constructor and native playback is the default', async ({ page }) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  const native = await page.evaluate(() => {
+    const Player = (window as any).APlayer;
+    const p = new Player({ container: document.querySelector('#player'), audio: [], preload: 'none' });
+    p.list.add([{ name: 'First', url: '/untouched.wav' }]);
+    const isNative = p.audio instanceof HTMLAudioElement;
+    p.destroy();
+    return isNative;
+  });
+  expect(native).toBe(true);
+});
+
+test('switching to a custom source hands the native element to its handler', async ({ page }) => {
+  await testAlbum(page);
+  const result = await page.evaluate(() => {
+    const p = (window as any).player;
+    const clock = p.audio;
+    let native = false;
+    p.options.customAudioType = { custom: (audio: HTMLAudioElement) => { native = audio instanceof HTMLAudioElement; } };
+    p.list.add([{ name: 'Custom', url: '/test', type: 'custom' }]);
+    p.list.switch(3);
+    p.list.switch(0);
+    const restored = p.audio === clock;
+    p.destroy();
+    return { native, restored };
+  });
+  expect(result).toEqual({ native: true, restored: true });
+});

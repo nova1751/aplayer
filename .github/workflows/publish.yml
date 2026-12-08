@@ -1,0 +1,50 @@
+name: Publish to npm
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+jobs:
+  verify:
+    outputs:
+      already_published: ${{ steps.registry.outputs.present }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Match release tag to package version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:package -- release
+      - name: Check for an identical published version
+        id: registry
+        run: node scripts/registry-state.mjs release/*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: release/*.tgz
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: needs.verify.outputs.already_published == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: release
+      - name: Publish verified tarball
+        run: npm publish release/*.tgz --access public --provenance --registry=https://registry.npmjs.org/
