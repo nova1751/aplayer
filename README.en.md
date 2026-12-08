@@ -24,7 +24,7 @@ Import the default constructor from `@nova1751/aplayer` and load `@nova1751/apla
 | CommonJS | `require('@nova1751/aplayer')` returns the constructor |
 | Classic script tags | Load `dist/APlayer.min.css` and `dist/APlayer.min.js` to use the global `APlayer` |
 
-Before the first npm release, extract the `npm-package` CI artifact and run `npm install ./nova1751-aplayer-1.3.1.tgz`. After publication, use `npm install @nova1751/aplayer`. [Build artifacts](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [Releases](https://github.com/nova1751/aplayer/releases)
+Install with `npm install @nova1751/aplayer` or `pnpm add @nova1751/aplayer`. [Build artifacts](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [Releases](https://github.com/nova1751/aplayer/releases)
 
 ## Playback
 

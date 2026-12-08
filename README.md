@@ -24,7 +24,7 @@
 | CommonJS | `require('@nova1751/aplayer')` 返回构造函数 |
 | 传统网页 | 加载 `dist/APlayer.min.css` 和 `dist/APlayer.min.js`，使用全局 `APlayer` |
 
-npm 发布前可以下载 CI 中的 `npm-package` 构建产物，解压后用 `npm install ./nova1751-aplayer-1.3.1.tgz` 安装。发布后使用 `npm install @nova1751/aplayer`。[构建产物](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [版本记录](https://github.com/nova1751/aplayer/releases)
+使用 `npm install @nova1751/aplayer` 或 `pnpm add @nova1751/aplayer` 安装。[构建产物](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [版本记录](https://github.com/nova1751/aplayer/releases)
 
 ## 播放模式
 
