@@ -11,7 +11,7 @@ type Track = {
   offset: number;
 };
 
-/** Longest wait for AudioContext.resume() before treating playback as blocked. */
+/** Longest wait for AudioContext.resume(), before any user gesture, to treat playback as blocked. */
 const UNLOCK_TIMEOUT = 1000;
 
 function track(url: string): Track {
@@ -212,6 +212,12 @@ export class AlbumAudio extends EventTarget implements MediaClock {
    * Report that like a media element would, so the player shows the play button again.
    */
   private async unlock(ctx: AudioContext, t: Track) {
+    // After a user gesture, a slow audio device may take a while to open. Only a page
+    // nobody has interacted with yet can be blocked, so only then give up waiting.
+    if (navigator.userActivation?.hasBeenActive !== false) {
+      await ctx.resume();
+      return;
+    }
     let timer: number | undefined;
     await Promise.race([
       ctx.resume(),
