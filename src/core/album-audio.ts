@@ -11,6 +11,9 @@ type Track = {
   offset: number;
 };
 
+/** Longest wait for AudioContext.resume() before treating playback as blocked. */
+const UNLOCK_TIMEOUT = 1000;
+
 function track(url: string): Track {
   return { url, request: new AbortController(), startFrame: 0, offset: 0 };
 }
@@ -178,12 +181,17 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.gain.connect(this.ctx.destination);
         this.syncVolume();
       }
+      const decoding = this.decode(t, this.ctx);
+      // Awaited below. A blocked play leaves the decode running for the next attempt.
+      decoding.catch(() => {});
       // Unlock on the user's gesture, before waiting for network or decode.
-      await Promise.all([this.ctx.resume(), this.decode(t, this.ctx)]);
+      await this.unlock(this.ctx, t);
+      await decoding;
       if (this.current !== t || !this.playing || t.node || this.native) return;
       this.schedule(t);
       this.didStart();
-    } catch {
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'NotAllowedError') throw error;
       if (this.current !== t || !this.playing || this.native) return;
       // Cross-origin media can still be playable by an ordinary audio element.
       const audio = new Audio();
@@ -197,6 +205,25 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       audio.src = t.url;
       await audio.play();
     }
+  }
+
+  /**
+   * Browsers keep resume() pending, rather than rejecting it, while autoplay is blocked.
+   * Report that like a media element would, so the player shows the play button again.
+   */
+  private async unlock(ctx: AudioContext, t: Track) {
+    let timer: number | undefined;
+    await Promise.race([
+      ctx.resume(),
+      new Promise((resolve) => {
+        timer = window.setTimeout(resolve, UNLOCK_TIMEOUT);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (ctx.state === 'running' || this.current !== t || !this.playing) return;
+    this.playing = false;
+    this.emit('pause');
+    throw new DOMException('Playback requires a user gesture.', 'NotAllowedError');
   }
 
   pause() {
@@ -269,11 +296,14 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   }
 
   private didStart() {
+    const t = this.current;
     this.emit('durationchange');
     this.emit('progress');
     this.emit('playing');
     this.emit('timeupdate');
     this.stopTick();
+    // A listener may have paused, switched or destroyed the player.
+    if (!this.playing || this.current !== t) return;
     this.tick = window.setInterval(() => this.emit('timeupdate'), 150);
     this.refreshNext();
   }

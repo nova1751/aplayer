@@ -141,3 +141,118 @@ test('an interrupted touch restores the progress display without seeking', async
     released: 50,
   });
 });
+
+for (const gapless of [false, true]) {
+  const mode = gapless ? 'album' : 'native';
+
+  test(`${mode} playback stops the previous track and skips a source the browser cannot play`, async ({
+    page,
+  }) => {
+    await page.evaluate((gapless) => {
+      window.player = new window.APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless,
+        preload: 'none',
+        audio: [
+          { name: 'Working', url: '/native-fallback.wav' },
+          { name: 'Unsupported', url: '/stream.mpd', type: 'dash' },
+          { name: 'After', url: '/native-fallback.wav' },
+        ],
+      });
+    }, gapless);
+    const root = page.locator('#player');
+    await root.locator('.aplayer-button').click();
+    await expect
+      .poll(() => page.evaluate(() => window.player.audio.currentTime))
+      .toBeGreaterThan(0);
+    const switched = await page.evaluate(() => {
+      const p = window.player;
+      p.list.switch(1);
+      return {
+        mediaPaused: p.audio.paused,
+        hasSource: p.nativeAudio.hasAttribute('src'),
+        paused: p.paused,
+      };
+    });
+    expect(switched).toEqual({ mediaPaused: true, hasSource: false, paused: true });
+    await expect(root.locator('.aplayer-title')).toHaveText('After');
+    await expect(root.locator('.aplayer-button')).toHaveAccessibleName('Pause');
+  });
+
+  test(`${mode} playback stops when the last track of a non-looping playlist fails`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.evaluate((gapless) => {
+      const p = new window.APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless,
+        loop: 'none',
+        preload: 'none',
+        audio: [
+          { name: 'Working', url: '/native-fallback.wav' },
+          { name: 'Broken', url: '/missing.wav' },
+        ],
+      });
+      window.player = p;
+      window.sequence = [];
+      p.on('listswitch', ({ index }) => window.sequence.push(index));
+      p.list.switch(1);
+      p.play();
+    }, gapless);
+    await expect(page.locator('.aplayer-notice')).toHaveText('An audio error has occurred.');
+    await page.clock.runFor(2500);
+    expect(await page.evaluate(() => [window.sequence, window.player.paused])).toEqual([[1], true]);
+  });
+
+  test(`${mode} playback loads a failed source again when play is pressed`, async ({
+    page,
+    browserName,
+  }) => {
+    const id = `?${mode}-${browserName}-${Date.now()}`;
+    await page.evaluate(
+      ({ gapless, url }) => {
+        window.player = new window.APlayer({
+          container: document.querySelector<HTMLElement>('#player')!,
+          gapless,
+          preload: 'none',
+          audio: { name: 'Flaky', url },
+        });
+      },
+      { gapless, url: `/flaky.wav${id}` },
+    );
+    const button = page.locator('#player .aplayer-button');
+    await button.click();
+    await expect(page.locator('.aplayer-notice')).toHaveText('An audio error has occurred.');
+    await expect(button).toHaveAccessibleName('Play');
+    await page.evaluate((id) => fetch(`/recover${id}`), id);
+    await button.click();
+    await expect(button).toHaveAccessibleName('Pause');
+    await expect
+      .poll(() => page.evaluate(() => window.player.audio.currentTime))
+      .toBeGreaterThan(0);
+  });
+}
+
+test('a blocked album autoplay shows the play button and starts on the first click', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Depends on the Chromium autoplay policy');
+  // An inline script runs without the user activation that page.evaluate() grants.
+  await page.route('**/autoplay', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><link rel="stylesheet" href="/APlayer.min.css"><div id="player"></div>
+        <script src="/APlayer.min.js"></script>
+        <script>window.player = new APlayer({ container: document.getElementById('player'), gapless: true, autoplay: true, audio: { name: 'Album', url: '/native-fallback.wav' } });</script>`,
+    }),
+  );
+  await page.goto('/autoplay');
+  const root = page.locator('#player');
+  await expect(root.locator('.aplayer-button')).toHaveAccessibleName('Play');
+  await expect(root).not.toHaveClass(/aplayer-loading/);
+  await root.locator('.aplayer-button').click();
+  await expect(root.locator('.aplayer-button')).toHaveAccessibleName('Pause');
+  await expect.poll(() => page.evaluate(() => window.player.audio.currentTime)).toBeGreaterThan(0);
+});

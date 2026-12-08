@@ -41,21 +41,23 @@ try {
     `import Player, { type Options, type Track } from '@nova1751/aplayer'; import '@nova1751/aplayer/style.css'; const options: Options = {}; const tracks: Track[] = [];${usage}`,
   );
   writeFileSync(join(temp, 'use.cts'), `import Player = require('@nova1751/aplayer');${usage}`);
-  execFileSync(
-    process.execPath,
-    [
-      binary('typescript', 'tsc'),
-      '--noEmit',
-      '--strict',
-      '--target',
-      'es2022',
-      '--module',
-      'nodenext',
-      'use.mts',
-      'use.cts',
-    ],
-    { cwd: temp, stdio: 'inherit' },
-  );
+  // node16 cannot require ESM declarations, so it checks the CommonJS types are self-contained.
+  for (const module of ['nodenext', 'node16'])
+    execFileSync(
+      process.execPath,
+      [
+        binary('typescript', 'tsc'),
+        '--noEmit',
+        '--strict',
+        '--target',
+        'es2022',
+        '--module',
+        module,
+        'use.mts',
+        'use.cts',
+      ],
+      { cwd: temp, stdio: 'inherit' },
+    );
   const smoke = `import Player from '@nova1751/aplayer';
     import {createRequire} from 'node:module';
     import assert from 'node:assert/strict';

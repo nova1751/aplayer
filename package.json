@@ -58,7 +58,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build": "pnpm run typecheck && node scripts/build.ts && tsc -p tsconfig.build.json",
+    "build": "pnpm run typecheck && node scripts/build.ts && tsc -p tsconfig.build.json && node scripts/cjs-types.ts",
     "prepack": "pnpm run build",
     "test": "pnpm run test:unit && pnpm run build && playwright test",
     "test:package": "node scripts/test-package.ts",

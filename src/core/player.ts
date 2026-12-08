@@ -28,10 +28,12 @@ interface HlsInstance {
   loadSource(url: string): void;
   attachMedia(audio: HTMLAudioElement): void;
   destroy(): void;
+  on?(event: string, listener: (event: string, data?: { fatal?: boolean }) => void): void;
 }
 interface HlsConstructor {
   new (): HlsInstance;
   isSupported(): boolean;
+  Events?: { ERROR?: string };
 }
 
 class APlayer {
@@ -62,6 +64,9 @@ class APlayer {
   private customRequest: AbortController | null = null;
   private customReady: Promise<void> | null = null;
   private noticeTime?: number;
+  /** The current source failed to load. A media element does not retry it on play(). */
+  private sourceFailed = false;
+  private skipTimer?: number;
 
   constructor(options: API.Options = {}) {
     this.options = handleOption(options);
@@ -100,10 +105,11 @@ class APlayer {
     if (this.options.fixed) {
       this.container.classList.add('aplayer-fixed');
       this.template.body.style.width = `${this.template.body.offsetWidth - 18}px`;
+      // The template hides the controls only while the fixed body is measured.
+      this.template.info.style.display = '';
     }
     if (this.options.mini) {
       this.setMode('mini');
-      this.template.info.style.display = 'block';
     }
     if (this.template.info.offsetWidth < 200) {
       this.template.time.classList.add('aplayer-time-narrow');
@@ -208,29 +214,29 @@ class APlayer {
     });
 
     // audio download error: an error occurs
-    let skipTime: number | undefined;
     let failures = 0;
     for (const event of ['playing', 'listclear'] as const)
       this.on(event, () => {
         failures = 0;
       });
     this.on('error', () => {
-      clearTimeout(skipTime);
-      if (++failures < this.list.audios.length) {
+      this.sourceFailed = true;
+      this.cancelSkip();
+      // Stop after a full round of failures, or at the end of a playlist that does not loop.
+      if (++failures < this.list.audios.length && !this.isLastInOrder()) {
         this.notice('An audio error has occurred, player will skip forward in 2 seconds.');
-        skipTime = window.setTimeout(() => {
+        this.skipTimer = window.setTimeout(() => {
+          this.skipTimer = undefined;
           this.skipForward();
         }, 2000);
       } else {
-        // Every track has failed in a row. Stop instead of cycling through the list forever.
         failures = 0;
         this.pause();
         if (this.list.audios.length) this.notice('An audio error has occurred.');
       }
     });
-    this.on('destroy', () => clearTimeout(skipTime));
-    for (const event of ['listswitch', 'listclear'] as const)
-      this.on(event, () => clearTimeout(skipTime));
+    for (const event of ['destroy', 'listswitch', 'listclear'] as const)
+      this.on(event, () => this.cancelSkip());
 
     this.on('ended', () => {
       if (!this.list.audios.length) return;
@@ -245,16 +251,27 @@ class APlayer {
     });
   }
 
-  // Audio preloading and playlist advancement must agree on the next track.
-  private successorIndex(): number | null {
+  private cancelSkip() {
+    clearTimeout(this.skipTimer);
+    this.skipTimer = undefined;
+  }
+
+  /** Whether the current track is the last one of a playlist that does not loop. */
+  private isLastInOrder() {
     const { index, audios } = this.list;
-    if (!audios.length) return null;
-    if (this.options.loop === 'one') return index;
+    if (this.options.loop !== 'none' || !audios.length) return false;
     const last =
       this.options.order === 'list'
         ? audios.length - 1
         : this.randomOrder[this.randomOrder.length - 1];
-    if (this.options.loop === 'none' && index === last) return null;
+    return index === last;
+  }
+
+  // Audio preloading and playlist advancement must agree on the next track.
+  private successorIndex(): number | null {
+    if (!this.list.audios.length) return null;
+    if (this.options.loop === 'one') return this.list.index;
+    if (this.isLastInOrder()) return null;
     return this.nextIndex();
   }
 
@@ -310,6 +327,7 @@ class APlayer {
 
   setAudio(audio: API.NormalizedTrack) {
     ++this.playRevision;
+    this.sourceFailed = false;
     this.cancelCustomSource();
     if (this.hls) {
       this.hls.destroy();
@@ -336,12 +354,10 @@ class APlayer {
     }
 
     let type = audio.type;
-    if (this.options.customAudioType?.[type]) {
-      if (typeof this.options.customAudioType[type] === 'function') {
-        this.loadCustom(this.options.customAudioType[type], audio);
-      } else {
-        console.error(`Illegal customType: ${type}`);
-      }
+    const custom = this.options.customAudioType?.[type];
+    if (custom) {
+      if (typeof custom !== 'function') return this.rejectSource(`Illegal customType: ${type}`);
+      this.loadCustom(custom, audio);
     } else {
       if (!type || type === 'auto' || (type === 'normal' && /\.m3u8(?:[?#]|$)/i.test(audio.url))) {
         if (/m3u8(#|\?|$)/i.exec(audio.url)) {
@@ -353,24 +369,53 @@ class APlayer {
       if (type === 'hls') {
         const Hls = (window as Window & { Hls?: HlsConstructor }).Hls;
         if (Hls?.isSupported()) {
-          this.hls = new Hls();
-          this.hls.loadSource(audio.url);
-          this.hls.attachMedia(this.nativeAudio);
+          const hls = new Hls();
+          this.hls = hls;
+          // hls.js reports network and decoding failures through its own events.
+          hls.on?.(Hls.Events?.ERROR ?? 'hlsError', (_, data) => {
+            if (data?.fatal && this.hls === hls) this.rejectSource('HLS playback failed.');
+          });
+          hls.loadSource(audio.url);
+          hls.attachMedia(this.nativeAudio);
         } else if (
           this.nativeAudio.canPlayType('application/x-mpegURL') ||
           this.nativeAudio.canPlayType('application/vnd.apple.mpegURL')
         ) {
           this.audio.src = audio.url;
         } else {
-          this.notice('Error: HLS is not supported.');
+          return this.rejectSource('HLS is not supported.');
         }
       } else if (type === 'normal') {
         this.audio.src = audio.url;
+      } else {
+        return this.rejectSource(`No handler for audio type: ${type}`);
       }
     }
     this.seek(0);
 
     if (!this.paused || this.resumeOnSwitch) this.play();
+  }
+
+  /**
+   * Report a source this browser cannot load. Nothing from the previous track may keep
+   * playing, and the error handler decides whether to skip ahead or stop.
+   */
+  private rejectSource(reason: string) {
+    if (this.hls) {
+      this.hls.destroy();
+      this.hls = null;
+    }
+    if (this.nativeAudio.hasAttribute('src')) {
+      this.nativeAudio.removeAttribute('src');
+      this.nativeAudio.load();
+    }
+    this.seek(0);
+    const resume = !this.paused || this.resumeOnSwitch;
+    ++this.playRevision;
+    this.setUIPaused();
+    this.resumeOnSwitch = resume;
+    console.warn(reason);
+    this.events.trigger('error', new Event('error'));
   }
 
   theme(
@@ -424,6 +469,13 @@ class APlayer {
 
   play() {
     if (this.destroyed || !this.list.audios.length) return;
+    if (this.sourceFailed) {
+      this.setUIPlaying();
+      // Either start the track a pending skip lands on, or load the failed source again.
+      if (this.skipTimer === undefined && this.currentTrack) this.setAudio(this.currentTrack);
+      else this.resumeOnSwitch = true;
+      return;
+    }
     const revision = ++this.playRevision;
     this.resumeOnSwitch = false;
     this.setUIPlaying();
@@ -569,6 +621,8 @@ class APlayer {
     } else if (mode === 'normal') {
       this.container.classList.remove('aplayer-narrow');
     }
+    // Collapsed controls keep their layout for the animation, so remove them from focus too.
+    this.template.info.inert = mode === 'mini';
   }
 
   notice(text: string, time = 2000, opacity = 0.8) {
