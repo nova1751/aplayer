@@ -59,6 +59,8 @@ player.destroy(); // 页面卸载时释放音频、定时器和交互监听
 
 使用 Node.js 24。运行 `npm ci`、`npx playwright install --with-deps chromium firefox webkit` 和 `npm test`。Linux 无声卡环境需要启动 PulseAudio 并提供一个输出设备（虚拟输出即可）。已有 Chromium 的环境可以设置 `CHROMIUM_PATH`。运行 `npm run test:package` 会打包、从该文件在临时项目中离线安装，再对安装后的播放器执行浏览器测试。测试会把同一段连续录音切成三首，并逐帧比较播放器输出与整段录音。
 
+推送与 `package.json` 版本一致的 Git 标签（如 `v1.2.0`），会运行测试并把安装包附在 GitHub Release 草稿中。
+
 `.github/workflows/publish.yml` 在发布 GitHub Release 时校验标签、验证安装包，并将同一份归档公开发布到 npm。首次发布可由有权限的维护者运行 `npm publish <已测试的.tgz> --access public`。后续自动发布在 npm 的 Trusted publishing 中绑定 GitHub 仓库 `nova1751/aplayer` 和工作流 `publish.yml`。该工作流使用 OIDC。
 
 从仓库根目录运行 `npm run build` 和 `python3 -m http.server 8000`，打开 `http://localhost:8000/examples/album/` 即可比较三段播放与同一段完整录音。
