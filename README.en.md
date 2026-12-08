@@ -105,6 +105,7 @@ Keep in mind:
 | `fixed` | `false` | Fixed (sticky bottom) mode |
 | `mini` | `false` | Mini mode |
 | `autoplay` | `false` | Start playing after creation, subject to browser autoplay policy |
+| `mediaSession` | `true` | Share track metadata, playback controls and progress with the OS. Disable when the host manages its own Media Session |
 | `gapless` | `false` | Enable gapless album mode, optionally `{ sampleRate }` |
 | `theme` | `'#b7daff'` | Theme color, overridable per track with `theme` |
 | `loop` | `'all'` | `'all'`, `'one'` or `'none'` |
@@ -124,10 +125,17 @@ Track fields:
 | --- | --- |
 | `url` | Audio URL, required. `.m3u8` plays through HLS when hls.js is loaded on the page |
 | `name` / `artist` | Title and artist. The legacy `title` / `author` also work |
+| `album` | Optional album name for the system Now Playing display |
 | `cover` | Cover image. The legacy `pic` also works |
 | `lrc` | Lyrics text or lyrics file URL, depending on `lrcType` |
 | `theme` | Theme color for this track |
 | `type` | Source type, `'normal'` by default. Can be `'hls'` or a key of `customAudioType` |
+
+### System media controls
+
+Browsers with Media Session support can show the current track in Control Center or on the lock screen. Media keys use the same play, pause and playlist actions as the page. Supported systems can also seek, rewind and fast-forward. Preloading leaves the current track on screen until the transition. The timeline stops while paused or buffering.
+
+When several players share a page, the most recent one to start playback owns the controls. Set `mediaSession: false` if the page already manages its media session.
 
 ## API
 

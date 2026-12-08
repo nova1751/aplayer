@@ -1,0 +1,151 @@
+import type APlayer from './player.js';
+import type { NormalizedTrack } from '../types.js';
+
+// Browsers expose one MediaSession per document, even if it contains several players.
+let owner: APlayer | undefined;
+let publishedTrack: NormalizedTrack | null = null;
+const playing = new Set<APlayer>();
+
+// Safari makes a Web Audio context eligible for Now Playing in the playback category.
+type AudioSession = { type: string };
+let changedCategory: AudioSession | undefined;
+
+function updateMetadata(session: MediaSession, track: NormalizedTrack) {
+  if (publishedTrack === track || typeof MediaMetadata === 'undefined') return;
+  const info: MediaMetadataInit = { title: track.name, artist: track.artist, album: track.album };
+  if (track.cover) {
+    try {
+      info.artwork = [{ src: new URL(track.cover, document.baseURI).href }];
+    } catch {
+      // A malformed artwork URL should not hide the track title.
+    }
+  }
+  session.metadata = new MediaMetadata(info);
+  publishedTrack = track;
+}
+
+function syncClock(player: APlayer) {
+  if (owner !== player) return;
+  const { mediaSession: session } = navigator;
+  const { duration, currentTime, playbackRate, seeking } = player.audio;
+  session.playbackState = playing.has(player) && !seeking ? 'playing' : 'paused';
+  if (
+    Number.isFinite(duration) &&
+    duration > 0 &&
+    Number.isFinite(currentTime) &&
+    Number.isFinite(playbackRate) &&
+    playbackRate !== 0
+  ) {
+    session.setPositionState?.({
+      duration,
+      position: Math.max(0, Math.min(currentTime, duration)),
+      playbackRate,
+    });
+  } else {
+    session.setPositionState?.();
+  }
+}
+
+function seek(player: APlayer, seconds: number | undefined) {
+  if (
+    seconds !== undefined &&
+    Number.isFinite(seconds) &&
+    Number.isFinite(player.duration) &&
+    player.duration > 0
+  ) {
+    player.seek(seconds);
+  }
+}
+
+const actions = {
+  play: (p) => p.play(),
+  pause: (p) => p.pause(),
+  previoustrack: (p) => p.skipBack(),
+  nexttrack: (p) => p.skipForward(),
+  seekto: (p, e) => seek(p, e.seekTime),
+  seekbackward: (p, e) => seek(p, p.audio.currentTime - (e.seekOffset ?? 10)),
+  seekforward: (p, e) => seek(p, p.audio.currentTime + (e.seekOffset ?? 10)),
+} satisfies Partial<Record<MediaSessionAction, (p: APlayer, e: MediaSessionActionDetails) => void>>;
+
+function bindActions(session: MediaSession, enabled: boolean) {
+  for (const name of Object.keys(actions) as (keyof typeof actions)[]) {
+    try {
+      session.setActionHandler(
+        name,
+        enabled
+          ? (event) => {
+              if (owner) actions[name](owner, event);
+            }
+          : null,
+      );
+    } catch {
+      // Browsers support different subsets of media actions.
+    }
+  }
+}
+
+function activate(player: APlayer) {
+  const track = player.currentTrack;
+  if (!track) return;
+  if (!owner) {
+    bindActions(navigator.mediaSession, true);
+    const { audioSession } = navigator as Navigator & { audioSession?: AudioSession };
+    if (audioSession?.type === 'auto') {
+      try {
+        audioSession.type = 'playback';
+        changedCategory = audioSession;
+      } catch {
+        // The page's permissions policy can prevent changing the category.
+      }
+    }
+  }
+  owner = player;
+  updateMetadata(navigator.mediaSession, track);
+  syncClock(player);
+}
+
+function relinquish(player: APlayer, clear: boolean) {
+  playing.delete(player);
+  if (owner !== player) return;
+  const previous = [...playing].pop();
+  if (previous) return activate(previous);
+  if (!clear) return syncClock(player); // Keep the paused player reachable from the play key.
+
+  owner = undefined;
+  publishedTrack = null;
+  const session = navigator.mediaSession;
+  bindActions(session, false);
+  session.playbackState = 'none';
+  session.setPositionState?.();
+  session.metadata = null;
+  if (changedCategory?.type === 'playback') changedCategory.type = 'auto';
+  changedCategory = undefined;
+}
+
+export function connectMediaSession(player: APlayer) {
+  if (!player.options.mediaSession || !navigator.mediaSession) return;
+  player.on('playing', () => {
+    if (player.destroyed || player.audio.paused || !player.currentTrack) return;
+    playing.delete(player);
+    playing.add(player);
+    activate(player);
+  });
+  player.on('pause', () => relinquish(player, false));
+  player.on('destroy', () => relinquish(player, true));
+  player.on('trackchange', ({ track }) => {
+    if (!track) return relinquish(player, true);
+    if (owner === player) {
+      updateMetadata(navigator.mediaSession, track);
+      syncClock(player);
+    }
+  });
+  for (const event of ['waiting', 'ended', 'emptied', 'error'] as const) {
+    player.on(event, () => {
+      playing.delete(player);
+      syncClock(player);
+    });
+  }
+  for (const event of ['seeking', 'seeked', 'durationchange', 'ratechange'] as const) {
+    player.on(event, () => syncClock(player));
+  }
+}

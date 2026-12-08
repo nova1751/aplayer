@@ -105,6 +105,7 @@ new APlayer({
 | `fixed` | `false` | 吸底模式 |
 | `mini` | `false` | 迷你模式 |
 | `autoplay` | `false` | 创建后自动播放，受浏览器自动播放策略限制 |
+| `mediaSession` | `true` | 将曲目信息、进度和播放控件同步到系统。页面自行管理 Media Session 时可关闭 |
 | `gapless` | `false` | 开启无缝专辑模式，可以传 `{ sampleRate }` |
 | `theme` | `'#b7daff'` | 主题色，单首曲目可以用 `theme` 覆盖 |
 | `loop` | `'all'` | 循环方式：`'all'`、`'one'`、`'none'` |
@@ -124,10 +125,17 @@ new APlayer({
 | --- | --- |
 | `url` | 音频地址，必填。`.m3u8` 会在页面已加载 hls.js 时自动用 HLS 播放 |
 | `name` / `artist` | 曲名和歌手，也兼容旧字段 `title` / `author` |
+| `album` | 可选的专辑名称，用于系统正在播放界面 |
 | `cover` | 封面，也兼容旧字段 `pic` |
 | `lrc` | 歌词文本或歌词文件地址，取决于 `lrcType` |
 | `theme` | 这首曲目的主题色 |
 | `type` | 音源类型，默认 `'normal'`，可以设为 `'hls'` 或 `customAudioType` 中的键名 |
+
+### 系统媒体控制
+
+支持 Media Session 的浏览器可以在控制中心或锁屏显示正在播放的曲目。媒体键与页面共用播放、暂停和切歌逻辑。支持进度控制的系统还可以跳转或快进、快退。预加载时仍显示当前曲目，实际切歌时才更新信息。暂停和缓冲时进度停在当前位置。
+
+同页有多个播放器时，最近实际开始播放的实例接管系统控件。页面已有媒体会话管理器时，可设置 `mediaSession: false`。
 
 ## API
 

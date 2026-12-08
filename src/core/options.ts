@@ -24,6 +24,7 @@ export default function handleOptions(input: Options = {}): PlayerOptions {
     fixed: false,
     autoplay: false,
     gapless: false,
+    mediaSession: true,
     mutex: true,
     lrcType: input.showlrc || input.lrc || 0,
     preload: 'auto',

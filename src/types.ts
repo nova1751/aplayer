@@ -16,6 +16,7 @@ export type PlayerOptions = Required<
     | 'autoplay'
     | 'mutex'
     | 'gapless'
+    | 'mediaSession'
     | 'lrcType'
     | 'preload'
     | 'theme'
@@ -33,6 +34,7 @@ export interface Track {
   url: string;
   name?: string;
   artist?: string;
+  album?: string;
   cover?: string;
   theme?: string;
   lrc?: string;
@@ -52,6 +54,7 @@ export interface Options {
   lrc?: Options['lrcType'];
   listmaxheight?: string;
   audio?: Track | readonly Track[];
+  mediaSession?: boolean;
   gapless?: boolean | { sampleRate: number };
   preload?: 'auto' | 'metadata' | 'none';
   autoplay?: boolean;
