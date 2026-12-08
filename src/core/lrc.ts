@@ -55,7 +55,7 @@ class Lrc {
     this.container.children[this.index]?.classList.remove('aplayer-lrc-current');
     this.index = index;
     this.container.children[index]?.classList.add('aplayer-lrc-current');
-    this.container.style.transform = `translateY(${-index * 16}px)`;
+    this.container.style.transform = `translateY(calc(${-index} * var(--aplayer-lrc-line-height, 16px)))`;
   }
 
   render(cues: Cue[]) {

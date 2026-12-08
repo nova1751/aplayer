@@ -7,5 +7,6 @@ declare global {
     p: Player;
     submitted?: boolean;
     sequence: number[];
+    gestures: string[];
   }
 }

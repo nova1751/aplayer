@@ -9,13 +9,33 @@ type Track = {
   node?: AudioBufferSourceNode;
   startFrame: number;
   offset: number;
+  preloadAttempts: number;
 };
 
 /** Longest wait for AudioContext.resume(), before any user gesture, to treat playback as blocked. */
 const UNLOCK_TIMEOUT = 1000;
+const PRELOAD_SECONDS = 30;
+const PRELOAD_TIMEOUT = 14000;
+const STARTUP_TIMEOUT = 4000;
+const RETRY_DELAY = 500;
+
+class AudioHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Audio HTTP ${status}`);
+  }
+}
+
+function canRetry(error: unknown) {
+  if (error instanceof AudioHttpError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  return (
+    error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
+  );
+}
 
 function track(url: string): Track {
-  return { url, request: new AbortController(), startFrame: 0, offset: 0 };
+  return { url, request: new AbortController(), startFrame: 0, offset: 0, preloadAttempts: 0 };
 }
 
 function stop(t?: Track) {
@@ -40,6 +60,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private playing = false;
   private advancing = false;
   private tick?: number;
+  private preloadTimer?: number;
   private level = 1;
   private silent = false;
 
@@ -62,6 +83,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     // APlayer selects the successor synchronously in its ended handler. Adopt the
     // node already sounding on the render thread; a manual switch starts at zero.
     const candidate = this.next?.url === url ? this.next : undefined;
+    clearTimeout(this.preloadTimer);
     release(this.current);
     if (this.next !== candidate) release(this.next);
     if (!this.advancing) stop(candidate);
@@ -155,15 +177,19 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   }
 
   private decode(t: Track, ctx: AudioContext) {
+    if (t.buffer) return Promise.resolve(t.buffer);
     t.loading ??= (async () => {
-      const signal = AbortSignal.any([t.request.signal, AbortSignal.timeout(20000)]);
+      const signal = AbortSignal.any([t.request.signal, AbortSignal.timeout(PRELOAD_TIMEOUT)]);
       const response = await fetch(t.url, { signal });
-      if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
+      if (!response.ok) throw new AudioHttpError(response.status);
       const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
       t.request.signal.throwIfAborted();
       t.buffer = buffer;
       return buffer;
-    })();
+    })().catch((error: unknown) => {
+      t.loading = undefined;
+      throw error;
+    });
     return t.loading;
   }
 
@@ -186,7 +212,23 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       decoding.catch(() => {});
       // Unlock on the user's gesture, before waiting for network or decode.
       await this.unlock(this.ctx, t);
-      await decoding;
+      if (this.current !== t || !this.playing || this.native) return;
+      // A foreground track can stream through the media element if fetching the
+      // entire file would keep the play button waiting.
+      let timer: number | undefined;
+      try {
+        await Promise.race([
+          decoding,
+          new Promise<never>((_, reject) => {
+            timer = window.setTimeout(
+              () => reject(new Error('Slow audio startup')),
+              STARTUP_TIMEOUT,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
       if (this.current !== t || !this.playing || t.node || this.native) return;
       this.schedule(t);
       this.didStart();
@@ -194,16 +236,39 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       if (error instanceof DOMException && error.name === 'NotAllowedError') throw error;
       if (this.current !== t || !this.playing || this.native) return;
       // Cross-origin media can still be playable by an ordinary audio element.
+      t.request.abort();
       const audio = new Audio();
       this.native = audio;
       for (const event of this.mediaEvents) {
         audio.addEventListener(event, () => {
-          if (this.native === audio) this.emit(event);
+          if (this.native !== audio) return;
+          if (event === 'play' || event === 'pause') {
+            const playing = event === 'play';
+            if (this.playing === playing) return;
+            this.playing = playing;
+          }
+          this.emit(event);
+          if (
+            event === 'playing' ||
+            event === 'seeked' ||
+            event === 'durationchange' ||
+            event === 'ratechange'
+          ) {
+            this.refreshNext();
+          }
         });
       }
       this.syncVolume();
       audio.src = t.url;
-      await audio.play();
+      try {
+        await audio.play();
+      } catch (reason) {
+        if (this.native === audio && this.playing) {
+          this.playing = false;
+          this.emit('pause');
+        }
+        throw reason;
+      }
     }
   }
 
@@ -233,7 +298,15 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   }
 
   pause() {
-    if (this.native) this.native.pause();
+    clearTimeout(this.preloadTimer);
+    if (this.next && !this.next.buffer) {
+      release(this.next);
+      this.next = undefined;
+    }
+    if (this.native) {
+      this.native.pause();
+      return;
+    }
     if (!this.playing) return;
     this.playing = false;
     const t = this.current;
@@ -273,6 +346,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   }
 
   refreshNext() {
+    clearTimeout(this.preloadTimer);
     const t = this.current;
     const ctx = this.ctx;
     const url = this.nextUrl();
@@ -280,24 +354,43 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       release(this.next);
       this.next = undefined;
     }
-    if (!url || !ctx || !t?.node || !t.buffer || this.next?.node) return;
+    if (!url || !ctx || !t || this.paused || (!t.node && !this.native)) return;
+    const remaining = this.duration - this.currentTime;
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    if (remaining > PRELOAD_SECONDS) {
+      // A backward seek can take a prepared successor out of the preload window.
+      release(this.next);
+      this.next = undefined;
+      this.preloadTimer = window.setTimeout(
+        () => this.refreshNext(),
+        Math.ceil(((remaining - PRELOAD_SECONDS) * 1000) / this.playbackRate),
+      );
+      return;
+    }
     this.next ??= track(url);
     const next = this.next;
-    const length = t.buffer.length;
-    // A single-track loop can share immutable PCM.
-    if (url === t.url) {
-      next.buffer = t.buffer;
-      next.loading = t.loading;
+    if (url === t.url && t.buffer) next.buffer = t.buffer;
+    if (next.buffer) {
+      // A native predecessor has no sample clock we can schedule against. The
+      // decoded successor will be adopted by the normal ended handler instead.
+      if (!next.node && t.node && t.buffer) {
+        this.schedule(next, t.startFrame + t.buffer.length - Math.round(t.offset * ctx.sampleRate));
+      }
+      return;
     }
+    if (next.loading || next.preloadAttempts >= 2) return;
+    next.preloadAttempts++;
     void this.decode(next, ctx)
       .then(() => {
-        if (this.current !== t || !t.node || this.next !== next || next.node) return;
-        const boundary = t.startFrame + length - Math.round(t.offset * ctx.sampleRate);
-        // A late buffer is retained for APlayer's normal end-to-start transition.
-        this.schedule(next, boundary);
+        if (this.next === next && this.current === t) this.refreshNext();
       })
-      .catch(() => {
-        /* The selected track can try native playback at the boundary. */
+      .catch((error: unknown) => {
+        if (this.next !== next || this.current !== t || this.paused) return;
+        if (next.preloadAttempts < 2 && canRetry(error)) {
+          this.preloadTimer = window.setTimeout(() => this.refreshNext(), RETRY_DELAY);
+        } else {
+          next.preloadAttempts = 2;
+        }
       });
   }
 
