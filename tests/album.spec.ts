@@ -1,22 +1,11 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const rate = 44100;
+import { rate, wav } from './wav.mjs';
+
 // Off the 128-frame Web Audio render quantum and the MP3 frame boundary.
 const lengths = [28739, 33617, 41951];
-const signal = (frame: number) => (frame * 29 % 1801) - 900;
 
-function wav(first: number, frames: number) {
-  const data = Buffer.alloc(44 + frames * 2);
-  data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVEfmt ', 8);
-  data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22);
-  data.writeUInt32LE(rate, 24); data.writeUInt32LE(rate * 2, 28);
-  data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34);
-  data.write('data', 36); data.writeUInt32LE(frames * 2, 40);
-  for (let i = 0; i < frames; i++) data.writeInt16LE(signal(first + i), 44 + 2 * i);
-  return data;
-}
-
-async function testAlbum(page: Page, frames = lengths) {
+async function testAlbum(page: Page, frames = lengths, gapless: true | { sampleRate: number } = true) {
   const urls = frames.map((_, i) => `/test-album/track-${i}.wav`);
   let offset = 0;
   for (const [i, n] of frames.entries()) {
@@ -25,15 +14,15 @@ async function testAlbum(page: Page, frames = lengths) {
     offset += n;
   }
   await page.goto('/');
-  await page.evaluate(async (urls) => {
+  await page.evaluate(async ({ urls, gapless }) => {
     const url = '/aplayer.mjs';
     const { default: APlayer } = await import(url);
     const player = new APlayer({
-      container: document.querySelector('#player'), gapless: true, preload: 'none',
+      container: document.querySelector('#player'), gapless, preload: 'none',
       audio: urls.map((url, i) => ({ name: `Track ${i + 1}`, url })),
     });
     Object.assign(window, { player });
-  }, urls);
+  }, { urls, gapless });
   return page.locator('#player');
 }
 
@@ -70,7 +59,7 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
       private connected?: Promise<void>;
       private tap?: AudioWorkletNode;
       private referenceStarted = false;
-      constructor() { super({ sampleRate: rate }); }
+      constructor(options?: AudioContextOptions) { super({ sampleRate: 48000, ...options }); }
       override createGain() {
         const gain = super.createGain();
         this.connected = this.audioWorklet.addModule(tapModule).then(() => {
@@ -101,7 +90,7 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
       override async resume() { await Promise.all([super.resume(), this.connected]); }
     };
   }, { rate, total });
-  const album = await testAlbum(page);
+  const album = await testAlbum(page, lengths, { sampleRate: rate });
   await page.route('**/test-album/reference.wav', (route) =>
     route.fulfill({ body: wav(0, total), contentType: 'audio/wav' }));
   await page.evaluate(async (rate) => {
@@ -141,12 +130,20 @@ test('pausing cancels scheduled sound and a manual selection replaces the queue'
 
 test('an unreadable Web Audio source can still play as native media', async ({ page }) => {
   const album = await testAlbum(page, [rate * 2, rate * 2]);
-  // A provider can allow a media element while denying a cross-origin fetch.
-  await page.route('**/test-album/track-0.wav', (route) =>
-    route.request().resourceType() === 'fetch' ? route.abort('failed') : route.fallback());
-  const native = page.waitForRequest((req) => req.resourceType() === 'media' && req.url().endsWith('track-0.wav'));
+  // The other host serves valid WAV data without CORS headers. Use a real HTTP
+  // response because some engines load native media outside Playwright routing.
+  await page.evaluate(() => {
+    const p = (window as any).player;
+    const url = new URL('/native-fallback.wav', location.href);
+    url.hostname = 'localhost';
+    p.list.audios[0].url = url.href;
+    p.list.switch(0);
+  });
   await album.locator('.aplayer-button').click();
-  await native;
+  await page.waitForFunction(() => {
+    const p = (window as any).player;
+    return p.list.index === 0 && p.audio.currentTime > 0.1 && p.audio.currentSrc.endsWith('/native-fallback.wav');
+  });
   await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
 });
 
@@ -194,4 +191,21 @@ test('switching to a custom source hands the native element to its handler', asy
     return { native, restored };
   });
   expect(result).toEqual({ native: true, restored: true });
+});
+
+test('shuffle advances in its prepared order and stops after its final track', async ({ page }) => {
+  const album = await testAlbum(page, [rate, rate, rate]);
+  await page.evaluate(() => {
+    const p = (window as any).player;
+    p.options.order = 'random'; p.options.loop = 'none';
+    p.randomOrder = [2, 0, 1]; p.list.switch(2);
+    const sequence: number[] = [];
+    p.on('listswitch', ({ index }: { index: number }) => sequence.push(index));
+    Object.assign(window, { sequence });
+  });
+  await album.locator('.aplayer-button').press('Enter');
+  await expect(album.locator('.aplayer-button')).toHaveAccessibleName('Pause');
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+  await expect(album.locator('.aplayer-button')).toHaveAccessibleName('Play');
+  expect(await page.evaluate(() => (window as any).sequence)).toEqual([0, 1, 2]);
 });

@@ -5,11 +5,12 @@ export default defineConfig({
   workers: 1,
   use: {
     baseURL: 'http://127.0.0.1:4371',
-    launchOptions: { executablePath: process.env.CHROMIUM_PATH },
   },
   projects: [
-    { name: 'chromium', use: devices['Desktop Chrome'] },
-    { name: 'mobile-chromium', grep: /@mobile/, use: devices['Pixel 7'] },
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], launchOptions: { executablePath: process.env.CHROMIUM_PATH } } },
+    { name: 'mobile-chromium', grep: /@mobile/, use: { ...devices['Pixel 7'], launchOptions: { executablePath: process.env.CHROMIUM_PATH } } },
+    { name: 'firefox', use: devices['Desktop Firefox'] },
+    { name: 'webkit', use: devices['Desktop Safari'] },
   ],
   webServer: {
     command: 'node tests/server.mjs',

@@ -1,4 +1,5 @@
 import Icons from './icons';
+import utils from './utils';
 import tplPlayer from '../template/player.art';
 
 class Template {
@@ -7,6 +8,24 @@ class Template {
         this.options = options.options;
         this.randomOrder = options.randomOrder;
         this.init();
+    }
+
+    updateSeekPosition (time, duration) {
+        const maximum = Number.isFinite(duration) ? duration : 0;
+        const position = Number.isFinite(time) ? Math.min(time, maximum) : 0;
+        this.barWrap.setAttribute('aria-valuemax', String(maximum));
+        this.barWrap.setAttribute('aria-valuenow', String(position));
+        this.barWrap.setAttribute('aria-valuetext', utils.secondToTime(position) + ' / ' + utils.secondToTime(maximum));
+    }
+
+    setPlaybackButton (playing) {
+        const icon = playing ? Icons.pause : Icons.play;
+        for (const button of [this.button, this.skipPlayButton]) {
+            button.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+            button.innerHTML = icon;
+        }
+        this.button.classList.toggle('aplayer-pause', playing);
+        this.button.classList.toggle('aplayer-play', !playing);
     }
 
     init () {
@@ -43,7 +62,7 @@ class Template {
         this.thumb = this.container.querySelector('.aplayer-thumb');
         this.volume = this.container.querySelector('.aplayer-volume');
         this.volumeBar = this.container.querySelector('.aplayer-volume-bar');
-        this.volumeButton = this.container.querySelector('.aplayer-time button');
+        this.volumeButton = this.container.querySelector('.aplayer-volume-wrap > button');
         this.volumeBarWrap = this.container.querySelector('.aplayer-volume-bar-wrap');
         this.loop = this.container.querySelector('.aplayer-icon-loop');
         this.order = this.container.querySelector('.aplayer-icon-order');

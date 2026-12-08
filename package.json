@@ -1,6 +1,6 @@
 {
   "name": "@nova1751/aplayer",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "APlayer with optional sample-accurate gapless album playback using Web Audio",
   "license": "MIT",
   "repository": {
@@ -26,8 +26,14 @@
   "jsdelivr": "./dist/APlayer.min.js",
   "exports": {
     ".": {
-      "import": "./dist/aplayer.mjs",
-      "require": "./dist/aplayer.cjs"
+      "import": {
+        "types": "./dist/aplayer.d.mts",
+        "default": "./dist/aplayer.mjs"
+      },
+      "require": {
+        "types": "./dist/aplayer.d.cts",
+        "default": "./dist/aplayer.cjs"
+      }
     },
     "./style.css": "./dist/APlayer.min.css",
     "./dist/APlayer.min.css": "./dist/APlayer.min.css",
@@ -54,6 +60,8 @@
     "@playwright/test": "1.65.2",
     "art-template": "4.13.4",
     "esbuild": "0.28.2",
-    "sass": "1.108.2"
-  }
+    "sass": "1.108.2",
+    "typescript": "6.0.3"
+  },
+  "types": "./dist/aplayer.d.mts"
 }

@@ -21,16 +21,24 @@ class Events {
             if (!this.events[name]) {
                 this.events[name] = [];
             }
-            this.events[name].push(callback);
+            // Each subscription owns its listener, including repeated callbacks.
+            const entry = (data) => callback(data);
+            this.events[name].push(entry);
+            return () => {
+                const listeners = this.events[name];
+                const index = listeners?.indexOf(entry) ?? -1;
+                if (index !== -1) listeners.splice(index, 1);
+            };
         }
     }
 
     trigger (name, data) {
-        if (this.events[name] && this.events[name].length) {
-            for (let i = 0; i < this.events[name].length; i++) {
-                this.events[name][i](data);
-            }
-        }
+        // A consumer may unsubscribe while handling this event.
+        this.events[name]?.slice().forEach((listener) => listener(data));
+    }
+
+    clear () {
+        this.events = {};
     }
 
     type (name) {

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APlayer · 无缝专辑试听</title>
+  <link rel="stylesheet" href="../../dist/APlayer.min.css">
+  <style>
+    :root { color-scheme: light; font-family: "Source Sans 3", system-ui, sans-serif; color: #163c35; background: #f4f6f1; }
+    body { margin: 0; }
+    main { max-width: 620px; margin: clamp(48px, 12vh, 120px) auto; padding: 0 24px; }
+    h1 { font-size: clamp(30px, 6vw, 48px); line-height: 1.15; letter-spacing: -.035em; margin: 12px 0; }
+    p { line-height: 1.7; }
+    header > small { color: #41665b; font-family: ui-monospace, monospace; }
+    #album { margin: 30px 0; border-radius: 7px; }
+    section { border-top: 1px solid #bbc9be; margin-top: 32px; padding-top: 12px; }
+    h2 { font-size: 17px; }
+    audio { width: 100%; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><small id="version">APlayer</small><h1>无缝专辑试听</h1></header>
+    <p>点击封面从第一首开始听。音乐在 4.37 秒和 8.86 秒处切换曲名，旋律应当连续。</p>
+    <div id="album"></div>
+    <section aria-labelledby="reference"><h2 id="reference">整段原声对照</h2>
+      <p>同一段 14.4 秒录音，保留为一个文件。可以来回试听两处接缝。</p>
+      <audio id="whole" controls aria-label="整段原声"></audio>
+    </section>
+  </main>
+  <script src="../../dist/APlayer.min.js"></script>
+  <script src="audition.js"></script>
+</body>
+</html>

@@ -216,7 +216,6 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
         height: 15px;
         border: none;
         background-color: transparent;
-        outline: none;
         cursor: pointer;
         opacity: .8;
         vertical-align: middle;
@@ -248,6 +247,12 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
         transform: rotate(180deg);
     }
 
+    button:focus-visible,
+    .aplayer-bar-wrap:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: -2px;
+    }
+
     .aplayer-lrc-content {
         display: none;
     }
@@ -267,6 +272,9 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
         }
 
         .aplayer-button {
+            padding: 0;
+            box-sizing: content-box;
+            cursor: pointer;
             position: absolute;
             border-radius: 50%;
             opacity: 0.8;

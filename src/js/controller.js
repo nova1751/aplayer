@@ -4,6 +4,8 @@ import Icons from './icons';
 class Controller {
     constructor (player) {
         this.player = player;
+        // A drag can outlive the element when a router unmounts the player.
+        this.listeners = new AbortController();
 
         this.initPlayButton();
         this.initPlayBar();
@@ -18,6 +20,10 @@ class Controller {
         this.initLrcButton();
     }
 
+    destroy () {
+        this.listeners.abort();
+    }
+
     initPlayButton () {
         this.player.template.pic.addEventListener('click', () => {
             this.player.toggle();
@@ -25,30 +31,49 @@ class Controller {
     }
 
     initPlayBar () {
-        const thumbMove = (e) => {
-            let percentage = ((e.clientX || e.changedTouches[0].clientX) - utils.getElementViewLeft(this.player.template.barWrap)) / this.player.template.barWrap.clientWidth;
-            percentage = Math.max(percentage, 0);
-            percentage = Math.min(percentage, 1);
+        const bar = this.player.template.barWrap;
+        const fraction = (event) => {
+            const x = event.changedTouches?.[0].clientX ?? event.clientX;
+            const rect = bar.getBoundingClientRect();
+            return rect.width ? Math.min(1, Math.max(0, (x - rect.left) / rect.width)) : 0;
+        };
+        bar.addEventListener('keydown', (event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
+            const duration = this.player.duration;
+            if (!Number.isFinite(duration) || duration <= 0) return;
+            const time = this.player.audio.currentTime;
+            let target;
+            switch (event.key) {
+                case 'Home': target = 0; break;
+                case 'End': target = duration; break;
+                case 'ArrowRight': case 'ArrowUp': target = time + 5; break;
+                case 'ArrowLeft': case 'ArrowDown': target = time - 5; break;
+                default: return;
+            }
+            event.preventDefault();
+            this.player.seek(target);
+        });
+
+        const thumbMove = (event) => {
+            const percentage = fraction(event);
+            const time = percentage * this.player.duration;
             this.player.bar.set('played', percentage, 'width');
-            this.player.lrc && this.player.lrc.update(percentage * this.player.duration);
-            this.player.template.ptime.innerHTML = utils.secondToTime(percentage * this.player.duration);
+            this.player.lrc && this.player.lrc.update(time);
+            this.player.template.ptime.textContent = utils.secondToTime(time);
+            this.player.template.updateSeekPosition(time, this.player.duration);
         };
 
         const thumbUp = (e) => {
             document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
             document.removeEventListener(utils.nameMap.dragMove, thumbMove);
-            let percentage = ((e.clientX || e.changedTouches[0].clientX) - utils.getElementViewLeft(this.player.template.barWrap)) / this.player.template.barWrap.clientWidth;
-            percentage = Math.max(percentage, 0);
-            percentage = Math.min(percentage, 1);
-            this.player.bar.set('played', percentage, 'width');
-            this.player.seek(this.player.bar.get('played', 'width') * this.player.duration);
+            this.player.seek(fraction(e) * this.player.duration);
             this.player.disableTimeupdate = false;
         };
 
         this.player.template.barWrap.addEventListener(utils.nameMap.dragStart, () => {
             this.player.disableTimeupdate = true;
-            document.addEventListener(utils.nameMap.dragMove, thumbMove);
-            document.addEventListener(utils.nameMap.dragEnd, thumbUp);
+            document.addEventListener(utils.nameMap.dragMove, thumbMove, { signal: this.listeners.signal });
+            document.addEventListener(utils.nameMap.dragEnd, thumbUp, { signal: this.listeners.signal });
         });
     }
 
@@ -67,26 +92,22 @@ class Controller {
         });
 
         const thumbMove = (e) => {
-            let percentage = 1 - ((e.clientY || e.changedTouches[0].clientY) - utils.getElementViewTop(this.player.template.volumeBar, this.player.options.fixed)) / this.player.template.volumeBar.clientHeight;
-            percentage = Math.max(percentage, 0);
-            percentage = Math.min(percentage, 1);
-            this.player.volume(percentage);
+            const y = e.changedTouches?.[0].clientY ?? e.clientY;
+            const rect = this.player.template.volumeBar.getBoundingClientRect();
+            if (rect.height) this.player.volume(1 - (y - rect.top) / rect.height);
         };
 
         const thumbUp = (e) => {
             this.player.template.volumeBarWrap.classList.remove('aplayer-volume-bar-wrap-active');
             document.removeEventListener(utils.nameMap.dragEnd, thumbUp);
             document.removeEventListener(utils.nameMap.dragMove, thumbMove);
-            let percentage = 1 - ((e.clientY || e.changedTouches[0].clientY) - utils.getElementViewTop(this.player.template.volumeBar, this.player.options.fixed)) / this.player.template.volumeBar.clientHeight;
-            percentage = Math.max(percentage, 0);
-            percentage = Math.min(percentage, 1);
-            this.player.volume(percentage);
+            thumbMove(e);
         };
 
         this.player.template.volumeBarWrap.addEventListener(utils.nameMap.dragStart, () => {
             this.player.template.volumeBarWrap.classList.add('aplayer-volume-bar-wrap-active');
-            document.addEventListener(utils.nameMap.dragMove, thumbMove);
-            document.addEventListener(utils.nameMap.dragEnd, thumbUp);
+            document.addEventListener(utils.nameMap.dragMove, thumbMove, { signal: this.listeners.signal });
+            document.addEventListener(utils.nameMap.dragEnd, thumbUp, { signal: this.listeners.signal });
         });
     }
 

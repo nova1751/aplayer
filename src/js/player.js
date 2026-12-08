@@ -111,7 +111,7 @@ class APlayer {
         this.nativeAudio.preload = this.options.preload;
         this.audio = this.nativeAudio;
         if (this.options.gapless && window.AudioContext) {
-            this.albumAudio = new AlbumAudio(() => this.nextAlbumUrl(), this.events.audioEvents);
+            this.albumAudio = new AlbumAudio(() => this.nextAlbumUrl(), this.events.audioEvents, this.options.gapless.sampleRate);
         }
         for (const media of [this.nativeAudio, this.albumAudio].filter(Boolean)) {
             for (const name of this.events.audioEvents) {
@@ -140,6 +140,7 @@ class APlayer {
         this.on('timeupdate', () => {
             if (!this.disableTimeupdate) {
                 this.bar.set('played', this.audio.currentTime / this.duration, 'width');
+                this.template.updateSeekPosition(this.audio.currentTime, this.duration);
                 this.lrc && this.lrc.update();
                 const currentTime = utils.secondToTime(this.audio.currentTime);
                 if (this.template.ptime.innerHTML !== currentTime) {
@@ -150,6 +151,7 @@ class APlayer {
 
         // show audio time: the metadata has loaded or changed
         this.on('durationchange', () => {
+            this.template.updateSeekPosition(this.audio.currentTime, this.duration);
             if (this.duration !== 1) {           // compatibility: Android browsers will output 1 at first
                 this.template.dtime.innerHTML = utils.secondToTime(this.duration);
             }
@@ -182,39 +184,27 @@ class APlayer {
             skipTime && clearTimeout(skipTime);
         });
 
-        // multiple audio play
         this.on('ended', () => {
-            if (this.options.loop === 'none') {
-                if (this.options.order === 'list') {
-                    if (this.list.index < this.list.audios.length - 1) {
-                        this.list.switch((this.list.index + 1) % this.list.audios.length);
-                        this.play();
-                    }
-                    else {
-                        this.list.switch((this.list.index + 1) % this.list.audios.length);
-                        this.pause();
-                    }
-                }
-                else if (this.options.order === 'random') {
-                    if (this.randomOrder.indexOf(this.list.index) < this.randomOrder.length - 1) {
-                        this.list.switch(this.nextIndex());
-                        this.play();
-                    }
-                    else {
-                        this.list.switch(this.nextIndex());
-                        this.pause();
-                    }
-                }
-            }
-            else if (this.options.loop === 'one') {
-                this.list.switch(this.list.index);
-                this.play();
-            }
-            else if (this.options.loop === 'all') {
-                this.skipForward();
-                this.play();
+            if (!this.list.audios.length) return;
+            const successor = this.successorIndex();
+            if (successor === null) {
+                this.pause();
+                this.list.switch(this.nextIndex());
+            } else {
+                this.list.switch(successor);
+                if (this.paused) this.play();
             }
         });
+    }
+
+    // Audio preloading and playlist advancement must agree on the next track.
+    successorIndex () {
+        const { index, audios } = this.list;
+        if (!audios.length) return null;
+        if (this.options.loop === 'one') return index;
+        const last = this.options.order === 'list' ? audios.length - 1 : this.randomOrder[this.randomOrder.length - 1];
+        if (this.options.loop === 'none' && index === last) return null;
+        return this.nextIndex();
     }
 
     isAlbumFile (track) {
@@ -225,10 +215,9 @@ class APlayer {
     }
 
     nextAlbumUrl () {
-        const { index, audios } = this.list;
-        const last = this.options.order === 'list' ? audios.length - 1 : this.randomOrder.at(-1);
-        if (this.options.loop === 'none' && index === last) return;
-        const track = audios[this.options.loop === 'one' ? index : this.nextIndex()];
+        const successor = this.successorIndex();
+        if (successor === null) return;
+        const track = this.list.audios[successor];
         if (this.isAlbumFile(track)) return track.url;
     }
 
@@ -294,9 +283,7 @@ class APlayer {
         }
         this.seek(0);
 
-        if (!this.paused) {
-            this.audio.play();
-        }
+        if (!this.paused) this.play();
     }
 
     theme (color = this.list.audios[this.list.index].theme || this.options.theme, index = this.list.index, isReset = true) {
@@ -316,6 +303,7 @@ class APlayer {
         time = Math.max(time, 0);
         time = Math.min(time, this.duration);
         this.audio.currentTime = time;
+        this.template.updateSeekPosition(time, this.duration);
         this.bar.set('played', time / this.duration, 'width');
         this.template.ptime.innerHTML = utils.secondToTime(time);
     }
@@ -327,13 +315,7 @@ class APlayer {
     setUIPlaying () {
         if (this.paused) {
             this.paused = false;
-            this.template.button.classList.remove('aplayer-play');
-            this.template.button.classList.add('aplayer-pause');
-            this.template.button.innerHTML = '';
-            setTimeout(() => {
-                this.template.button.innerHTML = Icons.pause;
-            }, 100);
-            this.template.skipPlayButton.innerHTML = Icons.pause;
+            this.template.setPlaybackButton(true);
         }
 
         this.timer.enable('loading');
@@ -365,13 +347,7 @@ class APlayer {
         if (!this.paused) {
             this.paused = true;
 
-            this.template.button.classList.remove('aplayer-pause');
-            this.template.button.classList.add('aplayer-play');
-            this.template.button.innerHTML = '';
-            setTimeout(() => {
-                this.template.button.innerHTML = Icons.play;
-            }, 100);
-            this.template.skipPlayButton.innerHTML = Icons.play;
+            this.template.setPlaybackButton(false);
         }
 
         this.container.classList.remove('aplayer-loading');
@@ -423,7 +399,7 @@ class APlayer {
      * bind events
      */
     on (name, callback) {
-        this.events.on(name, callback);
+        return this.events.on(name, callback);
     }
 
     /**
@@ -467,8 +443,10 @@ class APlayer {
         this.nativeAudio.removeAttribute('src');
         this.nativeAudio.load();
         clearTimeout(this.noticeTime);
+        this.controller.destroy();
         this.timer.destroy();
         this.events.trigger('destroy');
+        this.events.clear();
     }
 
     setMode (mode = 'normal') {

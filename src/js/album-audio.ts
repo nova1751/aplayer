@@ -38,7 +38,11 @@ export class AlbumAudio extends EventTarget {
   private level = 1;
   private silent = false;
 
-  constructor(private nextUrl: () => string | undefined, private mediaEvents: readonly string[]) {
+  constructor(
+    private nextUrl: () => string | undefined,
+    private mediaEvents: readonly string[],
+    private sampleRate?: number,
+  ) {
     super();
   }
 
@@ -126,7 +130,7 @@ export class AlbumAudio extends EventTarget {
     this.emit('play');
     try {
       if (!this.ctx) {
-        this.ctx = new AudioContext();
+        this.ctx = new AudioContext({ sampleRate: this.sampleRate });
         this.gain = this.ctx.createGain();
         this.gain.connect(this.ctx.destination);
         this.syncVolume();

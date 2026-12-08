@@ -13,6 +13,16 @@ try {
   const [{ filename }] = JSON.parse(result);
   writeFileSync(join(temp, 'package.json'), '{"private":true,"type":"module"}');
   execFileSync('npm', ['install', '--offline', '--no-audit', '--no-fund', '--ignore-scripts', join(out, filename)], { cwd: temp, stdio: 'inherit' });
+  const usage = `
+    const player = new Player({ gapless: { sampleRate: 44100 }, audio: { url: '/album.wav' } });
+    const unsubscribe: () => void = player.on('listswitch', ({ index }) => player.list.switch(index));
+    player.seek(player.audio.currentTime);
+    unsubscribe();
+  `;
+  writeFileSync(join(temp, 'use.mts'), "import Player from '@nova1751/aplayer';" + usage);
+  writeFileSync(join(temp, 'use.cts'), "import Player = require('@nova1751/aplayer');" + usage);
+  execFileSync(process.execPath, [join(project, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict',
+    '--target', 'es2022', '--module', 'nodenext', 'use.mts', 'use.cts'], { cwd: temp, stdio: 'inherit' });
   const smoke = `import Player from '@nova1751/aplayer';
     import {createRequire} from 'node:module';
     import assert from 'node:assert/strict';

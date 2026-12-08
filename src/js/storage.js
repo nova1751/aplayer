@@ -1,14 +1,14 @@
-import utils from './utils';
-
 class Storage {
     constructor (player) {
         this.storageName = player.options.storageName;
-
-        this.data = JSON.parse(utils.storage.get(this.storageName));
-        if (!this.data) {
-            this.data = {};
+        this.data = {};
+        try {
+            const saved = JSON.parse(localStorage.getItem(this.storageName));
+            if (saved && typeof saved === 'object' && !Array.isArray(saved)) this.data = saved;
+        } catch {
+            // Storage can be blocked or contain data left by an older integration.
         }
-        this.data.volume = this.data.volume || player.options.volume;
+        if (!Number.isFinite(this.data.volume)) this.data.volume = player.options.volume;
     }
 
     get (key) {
@@ -17,7 +17,11 @@ class Storage {
 
     set (key, value) {
         this.data[key] = value;
-        utils.storage.set(this.storageName, JSON.stringify(this.data));
+        try {
+            localStorage.setItem(this.storageName, JSON.stringify(this.data));
+        } catch {
+            // The current instance keeps working with its in-memory preferences.
+        }
     }
 }
 
