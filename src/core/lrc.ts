@@ -63,6 +63,7 @@ class Lrc {
     for (const [, text] of cues) {
       const line = document.createElement('p');
       line.textContent = text;
+      line.title = text;
       fragment.append(line);
     }
     this.current = cues;
