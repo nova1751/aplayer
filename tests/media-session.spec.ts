@@ -157,3 +157,52 @@ test('media session is optional and respects a host-managed session', async ({ p
   await page.locator('.aplayer-pic').click();
   await expect.poll(() => page.evaluate(() => window.p.audio.currentTime)).toBeGreaterThan(0);
 });
+
+test('the system media element carries one continuous mix and follows pause and teardown', async ({
+  page,
+}) => {
+  await mount(page, true);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'audioSession', {
+      configurable: true,
+      value: { type: 'auto' },
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject')!;
+    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+      ...descriptor,
+      set(value) {
+        descriptor.set!.call(this, value);
+        if (value instanceof MediaStream) {
+          Object.assign(window, { receiver: this, mix: value.getAudioTracks()[0] });
+        }
+      },
+    });
+  });
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Second');
+  const result = await page.evaluate(async () => {
+    const { receiver, mix } = window as Window & {
+      receiver: HTMLAudioElement;
+      mix: MediaStreamTrack;
+    };
+    const category = (navigator as Navigator & { audioSession: { type: string } }).audioSession;
+    const audible = !receiver.paused && mix.readyState === 'live' && category.type === 'playback';
+    window.player.pause();
+    const paused = receiver.paused;
+    const resumed = new Promise<void>((resolve) => {
+      const off = window.player.on('playing', () => {
+        off();
+        resolve();
+      });
+    });
+    window.player.play();
+    await resumed;
+    const sameStream =
+      !receiver.paused && (receiver.srcObject as MediaStream).getAudioTracks()[0] === mix;
+    window.player.destroy();
+    return [audible, paused, sameStream, mix.readyState, receiver.srcObject, category.type];
+  });
+  expect(result).toEqual([true, true, true, 'ended', null, 'auto']);
+});

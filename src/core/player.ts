@@ -152,6 +152,7 @@ class APlayer {
         () => this.nextAlbumUrl(),
         this.events.audioEvents,
         typeof this.options.gapless === 'object' ? this.options.gapless.sampleRate : undefined,
+        this.options.mediaSession,
       );
     }
     for (const media of this.albumAudio
