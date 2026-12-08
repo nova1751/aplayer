@@ -329,3 +329,36 @@ test('slow foreground fetch streams natively, emits one event per gesture and pr
   );
   expect(await page.evaluate(() => window.gestures)).toEqual(['play', 'pause', 'play']);
 });
+
+test('a progressing cold download keeps sample-accurate playback past four seconds', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (!String(input).endsWith('track-0.wav')) return response;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes.subarray(0, 44));
+            setTimeout(() => controller.enqueue(bytes.subarray(44, 1024)), 2400);
+            setTimeout(() => {
+              controller.enqueue(bytes.subarray(1024));
+              controller.close();
+            }, 5100);
+          },
+        }),
+      );
+    };
+  });
+  await album.locator('.aplayer-button').click();
+  // The Web Audio transport keeps the configured relative URL. Native fallback
+  // resolves it to an absolute URL and cannot read this route in every browser.
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.05, undefined, {
+    timeout: 10000,
+  });
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-album/track-0.wav');
+});

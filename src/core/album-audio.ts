@@ -10,13 +10,15 @@ type Track = {
   startFrame: number;
   offset: number;
   preloadAttempts: number;
+  lastProgress: number;
 };
 
 /** Longest wait for AudioContext.resume(), before any user gesture, to treat playback as blocked. */
 const UNLOCK_TIMEOUT = 1000;
 const PRELOAD_SECONDS = 30;
 const PRELOAD_TIMEOUT = 14000;
-const STARTUP_TIMEOUT = 4000;
+const STARTUP_STALL = 4000;
+const STARTUP_LIMIT = 12000;
 const RETRY_DELAY = 500;
 
 class AudioHttpError extends Error {
@@ -35,7 +37,14 @@ function canRetry(error: unknown) {
 }
 
 function track(url: string): Track {
-  return { url, request: new AbortController(), startFrame: 0, offset: 0, preloadAttempts: 0 };
+  return {
+    url,
+    request: new AbortController(),
+    startFrame: 0,
+    offset: 0,
+    preloadAttempts: 0,
+    lastProgress: 0,
+  };
 }
 
 function stop(t?: Track) {
@@ -182,7 +191,18 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       const signal = AbortSignal.any([t.request.signal, AbortSignal.timeout(PRELOAD_TIMEOUT)]);
       const response = await fetch(t.url, { signal });
       if (!response.ok) throw new AudioHttpError(response.status);
-      const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
+      t.lastProgress = performance.now();
+      const body = response.body?.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            t.lastProgress = performance.now();
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+      const bytes = await (body ? new Response(body) : response).arrayBuffer();
+      t.lastProgress = performance.now();
+      const buffer = await ctx.decodeAudioData(bytes);
       t.request.signal.throwIfAborted();
       t.buffer = buffer;
       return buffer;
@@ -191,6 +211,29 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       throw error;
     });
     return t.loading;
+  }
+
+  private async waitForBuffer(t: Track, decoding: Promise<AudioBuffer>) {
+    if (t.buffer) return;
+    const started = performance.now();
+    let timer: number | undefined;
+    const stalled = new Promise<never>((_, reject) => {
+      const check = () => {
+        const deadline = Math.min(
+          started + STARTUP_LIMIT,
+          Math.max(started, t.lastProgress) + STARTUP_STALL,
+        );
+        const remaining = deadline - performance.now();
+        if (remaining > 0) timer = window.setTimeout(check, Math.ceil(remaining));
+        else reject(new Error('Slow audio startup'));
+      };
+      timer = window.setTimeout(check, STARTUP_STALL);
+    });
+    try {
+      await Promise.race([decoding, stalled]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async play() {
@@ -213,22 +256,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       // Unlock on the user's gesture, before waiting for network or decode.
       await this.unlock(this.ctx, t);
       if (this.current !== t || !this.playing || this.native) return;
-      // A foreground track can stream through the media element if fetching the
-      // entire file would keep the play button waiting.
-      let timer: number | undefined;
-      try {
-        await Promise.race([
-          decoding,
-          new Promise<never>((_, reject) => {
-            timer = window.setTimeout(
-              () => reject(new Error('Slow audio startup')),
-              STARTUP_TIMEOUT,
-            );
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
+      await this.waitForBuffer(t, decoding);
       if (this.current !== t || !this.playing || t.node || this.native) return;
       this.schedule(t);
       this.didStart();
