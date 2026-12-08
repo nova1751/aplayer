@@ -133,24 +133,34 @@ test('both embedded lyric rows fit and scroll by a full line @mobile', async ({ 
   await mount(page);
   const rows = await page.evaluate(() => {
     window.player.destroy();
+    const container = document.querySelector<HTMLElement>('#player')!;
+    container.style.width = '300px';
+    const longLine = 'playing the next song '.repeat(6).trim();
     const p = new window.APlayer({
-      container: document.querySelector<HTMLElement>('#player')!,
+      container,
       lrcType: 1,
-      audio: [
-        { name: 'Lyrics', url: '/test.wav', lrc: '[00:00]Opening\n[00:01]playing\n[00:02]gypsy' },
-      ],
+      audio: {
+        name: 'Lyrics',
+        url: '/test.wav',
+        lrc: `[00:00]Opening\n[00:01]${longLine}\n[00:02]gypsy`,
+      },
     });
     p.lrc!.container.style.transition = 'none';
     p.lrc!.update(1.5);
     const viewport = p.template.lrcWrap.getBoundingClientRect();
-    const current = p.lrc!.container.children[1]!.getBoundingClientRect();
+    const active = p.lrc!.container.children[1] as HTMLElement;
+    const current = active.getBoundingClientRect();
     const next = p.lrc!.container.children[2]!.getBoundingClientRect();
     return {
+      longLineOverflows: active.scrollWidth > active.clientWidth,
+      hasFullText: active.title === longLine && active.textContent === longLine,
       top: current.top - viewport.top,
       spare: viewport.bottom - next.bottom,
       height: next.height,
     };
   });
+  expect(rows.longLineOverflows).toBe(true);
+  expect(rows.hasFullText).toBe(true);
   expect(Math.abs(rows.top)).toBeLessThan(1);
   expect(rows.spare).toBeGreaterThanOrEqual(-0.5);
   expect(rows.height).toBeGreaterThanOrEqual(18);
