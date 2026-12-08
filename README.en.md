@@ -2,57 +2,199 @@
 
 # APlayer
 
-A TypeScript music player for the web. Keep the classic APlayer skin and play a continuously recorded album across track boundaries.
+**A TypeScript rewrite of the web music player: the classic skin, with gapless album playback.**
 
-**[Installation](#installation)** · **[Playback](#playback)** · **[Migration](#migration)** · **[简体中文](./README.md)**
-
+[![npm version](https://img.shields.io/npm/v/@nova1751/aplayer?logo=npm&color=cb3837)](https://www.npmjs.com/package/@nova1751/aplayer)
+[![npm downloads](https://img.shields.io/npm/dm/@nova1751/aplayer?logo=npm&color=cb3837)](https://www.npmjs.com/package/@nova1751/aplayer)
 [![Build and tests](https://github.com/nova1751/aplayer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nova1751/aplayer/actions/workflows/ci.yml)
-[![TypeScript strict](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](./tsconfig.json)
-[![MIT license](https://img.shields.io/badge/license-MIT-427d6a)](./LICENSE)
+[![MIT license](https://img.shields.io/badge/license-MIT-427d6a)](https://github.com/nova1751/aplayer/blob/main/LICENSE)
 
-<img src="./.github/assets/album-boundary.png" width="100%" alt="Two parts of one 44.1 kHz recording share a continuous waveform across the track boundary.">
+[Install](#install) · [Quick start](#quick-start) · [Gapless albums](#gapless-albums) · [Options](#options) · [API](#api) · [Migration](#migrating-from-classic-aplayer) · [简体中文](https://github.com/nova1751/aplayer/blob/main/README.md)
+
+<img src="https://raw.githubusercontent.com/nova1751/aplayer/main/.github/assets/album-boundary.png" width="100%" alt="Two parts of one 44.1 kHz recording share a continuous waveform across the track boundary.">
 
 </div>
 
-## Installation
+## Features
 
-Import the default constructor from `@nova1751/aplayer` and load `@nova1751/aplayer/style.css` once. Create the player after its container mounts and call `player.destroy()` when it unmounts.
+- 🎧 **Gapless albums**: Web Audio schedules the next track right after the last frame of the current one, so live recordings and continuous albums never break at a track change.
+- 🎨 **Classic skin**: `new APlayer(options)`, the `aplayer-*` classes and most legacy options keep working.
+- 🧩 **Fully typed**: written in strict TypeScript, with declarations for both ESM and CommonJS.
+- ♿ **Accessible**: buttons, the progress bar and the playlist work from the keyboard, and the test suite runs axe checks.
+- 📱 **Touch friendly**: the progress and volume bars use Pointer Events for mouse, touch and pen.
+- 🛡️ **Verifiable builds**: every release is published from GitHub Actions through trusted publishing, with npm provenance.
+
+## Install
+
+```bash
+npm install @nova1751/aplayer
+# or
+pnpm add @nova1751/aplayer
+```
+
+Without a bundler, load it from a CDN:
+
+```html
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@nova1751/aplayer@1/dist/APlayer.min.css">
+<script src="https://cdn.jsdelivr.net/npm/@nova1751/aplayer@1/dist/APlayer.min.js"></script>
+```
 
 | Environment | Entry point |
 | --- | --- |
-| TypeScript, Astro, Vue or plain JavaScript | Default ESM export with declarations generated from source |
-| CommonJS | `require('@nova1751/aplayer')` returns the constructor |
-| Classic script tags | Load `dist/APlayer.min.css` and `dist/APlayer.min.js` to use the global `APlayer` |
+| ESM / TypeScript | `import APlayer from '@nova1751/aplayer'` |
+| CommonJS | `const APlayer = require('@nova1751/aplayer')` |
+| `<script>` tag | Global `APlayer` |
+| Styles | `@nova1751/aplayer/style.css`, imported once per page |
 
-Install with `npm install @nova1751/aplayer` or `pnpm add @nova1751/aplayer`. [Build artifacts](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [Releases](https://github.com/nova1751/aplayer/releases)
+## Quick start
 
-## Playback
+```ts
+import APlayer from '@nova1751/aplayer';
+import '@nova1751/aplayer/style.css';
 
-Native audio is the default. For a continuous album, set `gapless: true` and `order: 'list'`. When the source sample rate is known, use a value such as `gapless: { sampleRate: 44100 }` to decode and join tracks at that rate before output resampling.
+const player = new APlayer({
+  container: document.getElementById('player')!,
+  audio: [
+    {
+      name: 'Evening Breeze',
+      artist: 'Some Artist',
+      url: '/music/evening-breeze.mp3',
+      cover: '/music/evening-breeze.jpg',
+      lrc: '/music/evening-breeze.lrc',
+    },
+  ],
+  lrcType: 3,
+});
 
-The player decodes the current and following tracks and schedules their boundary on one Web Audio clock. Cross-origin sources require CORS and the next track must finish decoding in time. Silence in the recording is preserved. Lossy formats also depend on encoder padding metadata and browser decoding. Unreadable sources fall back to native audio, where a gap is possible.
+// In Vue, React, Astro and similar frameworks, destroy the player on unmount
+player.destroy();
+```
 
-## Migration
+> [!TIP]
+> Create the player after its container is mounted. In single-page apps, call `player.destroy()` when leaving the page. It stops playback, cancels pending requests and cleans up listeners and DOM.
 
-Classic `aplayer-*` skin classes, the constructor and playlist methods remain available. The player copies input options and tracks. Use `player.list` to edit the queue and `player.currentTrack` to read the current selection. The `trackchange` event fires after selection changes. Its track is `null` when the playlist is cleared. Each call to `player.on()` returns an unsubscribe function.
+## Gapless albums
 
-Remote lyrics are cancelled when switching tracks, clearing the queue or destroying the player. Notices render plain text. Custom source handlers can return a Promise and receive an `AbortSignal` as their fourth argument. Check it before assigning an asynchronously resolved URL to the media element.
+| Use case | Options | Behaviour |
+| --- | --- | --- |
+| Everyday playlists, web radio | Default | Native `<audio>` with the browser's own buffering |
+| Continuous albums, live recordings | `gapless: true`, `order: 'list'` | Schedules the next track right after the last frame of the current one on a single Web Audio clock |
+| Known master sample rate | `gapless: { sampleRate: 44100 }` | Decodes and joins tracks at that rate and leaves output resampling to the browser |
+
+```ts
+new APlayer({
+  container,
+  gapless: { sampleRate: 44100 },
+  order: 'list',
+  audio: album.tracks,
+});
+```
+
+Keep in mind:
+
+- Album mode decodes the current and the next track. Cross-origin sources must allow CORS, and the next track must finish decoding before the switch.
+- Silence in the files is preserved. With lossy formats, the seam also depends on encoder padding metadata and the browser's decoder.
+- If a source can't be read or decoded, playback falls back to native audio, where a gap is possible.
+
+## Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `container` | The `.aplayer` element | Player container |
+| `audio` | `[]` | One track or an array of tracks, see the fields below |
+| `fixed` | `false` | Fixed (sticky bottom) mode |
+| `mini` | `false` | Mini mode |
+| `autoplay` | `false` | Start playing after creation, subject to browser autoplay policy |
+| `gapless` | `false` | Enable gapless album mode, optionally `{ sampleRate }` |
+| `theme` | `'#b7daff'` | Theme color, overridable per track with `theme` |
+| `loop` | `'all'` | `'all'`, `'one'` or `'none'` |
+| `order` | `'list'` | `'list'` or `'random'` |
+| `preload` | `'auto'` | `'auto'`, `'metadata'` or `'none'` |
+| `volume` | `0.7` | Initial volume. User changes are remembered locally |
+| `mutex` | `true` | Pause other players on the page when this one starts |
+| `lrcType` | `0` | Lyrics source: `0` none, `1` `lrc` holds the lyrics text, `2` read from `.aplayer-lrc-content` in the container, `3` `lrc` is a lyrics file URL |
+| `listFolded` | `true` in fixed mode | Start with the playlist folded |
+| `listMaxHeight` | `'250px'` | Maximum playlist height |
+| `storageName` | `'aplayer-setting'` | `localStorage` key for saved settings |
+| `customAudioType` | — | Custom source handlers, keyed by track `type` |
+
+Track fields:
+
+| Field | Description |
+| --- | --- |
+| `url` | Audio URL, required. `.m3u8` plays through HLS when hls.js is loaded on the page |
+| `name` / `artist` | Title and artist. The legacy `title` / `author` also work |
+| `cover` | Cover image. The legacy `pic` also works |
+| `lrc` | Lyrics text or lyrics file URL, depending on `lrcType` |
+| `theme` | Theme color for this track |
+| `type` | Source type, `'normal'` by default. Can be `'hls'` or a key of `customAudioType` |
+
+## API
+
+### Methods
+
+| Method | Description |
+| --- | --- |
+| `play()` / `pause()` / `toggle()` | Play, pause, toggle |
+| `seek(seconds)` | Jump to a time |
+| `skipBack()` / `skipForward()` | Previous and next track |
+| `volume(value?)` | Get or set the volume (0 to 1) |
+| `theme(color?, index?)` | Change the theme color |
+| `setMode('normal' \| 'mini')` | Switch between normal and mini mode |
+| `notice(text, time?, opacity?)` | Show a plain-text notice |
+| `list.add(tracks)` / `list.remove(index)` / `list.switch(index)` / `list.clear()` | Manage the playlist |
+| `list.show()` / `list.hide()` / `list.toggle()` | Expand or fold the playlist |
+| `on(event, callback)` | Subscribe to an event. Returns an unsubscribe function |
+| `destroy()` | Destroy the player |
+| `currentTrack` | The current track, or `null` when the playlist is empty |
+
+### Events
+
+```ts
+const off = player.on('trackchange', ({ track }) => {
+  document.title = track ? `${track.name} - ${track.artist}` : 'Nothing playing';
+});
+
+off(); // unsubscribe when no longer needed
+```
+
+- **Player events**: `trackchange`, `listswitch`, `listadd`, `listremove`, `listclear`, `listshow`, `listhide`, `lrcshow`, `lrchide`, `noticeshow`, `noticehide`, `destroy`.
+- **Media events**: named after `HTMLMediaElement` events, such as `play`, `pause`, `timeupdate`, `ended` and `error`. Gapless mode fires `play`, `pause`, `playing`, `waiting`, `timeupdate`, `seeking`, `seeked`, `durationchange`, `progress` and `ended`. Loading events such as `loadedmetadata` and `canplay`, and `volumechange`, only fire during native playback.
+
+## Migrating from classic APlayer
+
+- **Same skin and constructor.** `new APlayer(options)`, `player.list` and the `aplayer-*` classes still work. The fixed and inline players share one control template.
+- **Sync page state with events.** Subscribe to `trackchange` to update the title and cover after a switch. When the playlist is cleared, `track` is `null`.
+- **Options are copied.** The player copies the options and tracks you pass in, so edit the queue through `player.list`. Options set to `undefined` are ignored, so component wrappers that forward unset props don't override defaults.
+- **Async custom sources.** Handlers in `customAudioType` may return a Promise and receive an `AbortSignal` as their fourth argument. Check `signal.aborted` before assigning an asynchronously resolved URL to `audio.src`.
+- **Legacy methods remain.** `switchAudio`, `addAudio` and `removeAudio` still work. Prefer the methods on `player.list` in new code.
 
 ## Development
 
-Use the Node.js version in `.node-version` and pnpm version in `package.json`. Local development and CI share `pnpm-lock.yaml`. Run `pnpm install --frozen-lockfile`, then install the three browser engines with `pnpm exec playwright install --with-deps chromium firefox webkit`. Headless Linux needs a working audio output, such as a PulseAudio null sink.
+<details>
+<summary>Local development, tests and releases</summary>
+
+Use the Node.js version in `.node-version` and the pnpm version declared in `package.json`:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec playwright install --with-deps chromium firefox webkit
+```
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm run check` | Run Biome lint and formatting checks, strict TypeScript checks and unit tests |
-| `pnpm run format` | Format TypeScript and JSON files |
-| `pnpm run test:unit` | Check track normalization, subscriptions and time formatting with the Node.js test runner |
-| `pnpm run build` | Build all JavaScript entry points, styles and declarations |
-| `pnpm test` | Unit and browser tests for sample-accurate playback, lyrics, keyboard navigation, lifecycle and axe accessibility checks |
-| `pnpm run test:package` | Install the tarball offline, verify its type exports and test the installed player |
+| `pnpm run check` | Biome lint and format checks, TypeScript checks and unit tests |
+| `pnpm run format` | Format the code |
+| `pnpm run build` | Build ESM, CommonJS, the `<script>` bundle, CSS and declarations |
+| `pnpm test` | Unit tests plus Chromium, Firefox and WebKit tests for gapless playback, lyrics, keyboard use, mounting and unmounting, and axe checks |
+| `pnpm run test:package` | Pack, install the tarball offline in a temporary project, check type entry points and test the installed package |
 
-Push a version tag matching `package.json` to prepare a GitHub Release draft with the verified tarball. Publishing the release invokes the npm workflow using OIDC. [Release workflow](./.github/workflows/publish.yml)
+The audio tests cut one recording into three tracks and compare the player's output with the full recording frame by frame. Headless Linux needs a virtual audio output; CI uses PulseAudio.
+
+**Releasing:** bump the version in `package.json` and push to `main`, then push a matching `v*` tag. Once CI passes, it creates a GitHub Release draft with the tarball attached. Publishing the draft runs [`publish.yml`](https://github.com/nova1751/aplayer/blob/main/.github/workflows/publish.yml), which publishes to npm through OIDC.
+
+</details>
 
 ## License
 
-Independently maintained under the MIT license, based on APlayer 1.10.1 by DIYgod. [Upstream source](https://github.com/DIYgod/APlayer/tree/v1.10.1) · [LICENSE](./LICENSE)
+[MIT](https://github.com/nova1751/aplayer/blob/main/LICENSE). Independently maintained, based on [DIYgod/APlayer](https://github.com/DIYgod/APlayer/tree/v1.10.1) 1.10.1. Thanks to the original author and all contributors.
