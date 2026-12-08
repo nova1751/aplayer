@@ -7,6 +7,8 @@ type Probe = {
 declare global {
   interface Window {
     sessionProbe: Probe;
+    receiver: HTMLAudioElement;
+    mix: MediaStreamTrack;
   }
 }
 
@@ -183,10 +185,7 @@ test('the system media element carries one continuous mix and follows pause and 
     .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
     .toBe('Second');
   const result = await page.evaluate(async () => {
-    const { receiver, mix } = window as Window & {
-      receiver: HTMLAudioElement;
-      mix: MediaStreamTrack;
-    };
+    const { receiver, mix } = window;
     const category = (navigator as Navigator & { audioSession: { type: string } }).audioSession;
     const audible = !receiver.paused && mix.readyState === 'live' && category.type === 'playback';
     window.player.pause();
