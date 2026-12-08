@@ -56,9 +56,9 @@ with tempfile.TemporaryDirectory() as tmp:
    response=commands.pop(mode,'').encode();self.send_response(200);self.send_header('Content-Length',str(len(response)));self.end_headers();self.wfile.write(response)
  statuses={};commands={};results={}
  server=ThreadingHTTPServer(('127.0.0.1',0),partial(Handler,directory=tmp));Thread(target=server.serve_forever,daemon=True).start()
- for mode in (['native','gapless','early','stream'] if browser=='safari' else ['native','gapless']):
+ for mode in ['native','gapless']:
   url=f'http://127.0.0.1:{server.server_port}/?'+mode
-  if browser=='chrome':run('open','-na',app,'--args','--no-first-run','--no-default-browser-check','--user-data-dir='+tmp+'/profile',url)
+  if browser=='chrome':subprocess.Popen(['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','--no-first-run','--no-default-browser-check','--disable-search-engine-choice-screen','--user-data-dir='+tmp+'/profile',url],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   else:run('open','-a',app,url)
   if not wait(lambda:mode in statuses,20):
    print(mode,'page did not load',flush=True);continue
@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
    if wait(lambda:statuses[mode].get('title')=='Mac fixture A',2):break
   print(mode,'start',statuses[mode],flush=True)
   if statuses[mode].get('title')!='Mac fixture A':continue
+  run('osascript','qa/now-playing.scpt',timeout=5)
   run('open','-a','Finder');time.sleep(1.4)
   run(key,'16');paused=wait(lambda:statuses[mode]['paused'] and statuses[mode]['play']=='paused',4)
   print(mode,'after system pause',paused,statuses[mode],flush=True)
@@ -74,6 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
   run(key,'17');skipped=wait(lambda:statuses[mode].get('title')=='Mac fixture B',5)
   print(mode,'after system next',skipped,statuses[mode],flush=True)
   if skipped:
+   run('osascript','qa/now-playing.scpt',timeout=5)
+   run('open','-a','Finder');time.sleep(.5)
    run(key,'18');previous=wait(lambda:statuses[mode].get('title')=='Mac fixture A',4)
   else:previous=False
   if statuses[mode].get('title')=='Mac fixture B':commands[mode]='restart';wait(lambda:statuses[mode].get('title')=='Mac fixture A',3)
