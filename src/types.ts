@@ -1,10 +1,33 @@
 import type APlayer from './core/player.js';
 
-export type CustomSource = (audio: HTMLAudioElement, track: Track, player: APlayer, signal: AbortSignal) => void | Promise<void>;
+export type CustomSource = (
+  audio: HTMLAudioElement,
+  track: Track,
+  player: APlayer,
+  signal: AbortSignal,
+) => void | Promise<void>;
 export type NormalizedTrack = Track & Required<Pick<Track, 'artist' | 'name' | 'type'>>;
-export type PlayerOptions = Required<Pick<Options, 'container' | 'fixed' | 'mini' | 'autoplay' | 'mutex' |
-  'gapless' | 'lrcType' | 'preload' | 'theme' | 'loop' | 'order' | 'volume' | 'listFolded' | 'listMaxHeight' |
-  'storageName'>> & Pick<Options, 'customAudioType'> & { audio: NormalizedTrack[] };
+export type PlayerOptions = Required<
+  Pick<
+    Options,
+    | 'container'
+    | 'fixed'
+    | 'mini'
+    | 'autoplay'
+    | 'mutex'
+    | 'gapless'
+    | 'lrcType'
+    | 'preload'
+    | 'theme'
+    | 'loop'
+    | 'order'
+    | 'volume'
+    | 'listFolded'
+    | 'listMaxHeight'
+    | 'storageName'
+  >
+> &
+  Pick<Options, 'customAudioType'> & { audio: NormalizedTrack[] };
 
 export interface Track {
   url: string;
@@ -64,13 +87,36 @@ export interface MediaClock extends EventTarget {
   pause(): void;
 }
 
-export type MediaEvent = 'abort' | 'canplay' | 'canplaythrough' | 'durationchange' | 'emptied' |
-  'ended' | 'error' | 'loadeddata' | 'loadedmetadata' | 'loadstart' | 'mozaudioavailable' |
-  'pause' | 'play' | 'playing' | 'progress' | 'ratechange' | 'seeked' | 'seeking' |
-  'stalled' | 'suspend' | 'timeupdate' | 'volumechange' | 'waiting';
+export type MediaEvent =
+  | 'abort'
+  | 'canplay'
+  | 'canplaythrough'
+  | 'durationchange'
+  | 'emptied'
+  | 'ended'
+  | 'error'
+  | 'loadeddata'
+  | 'loadedmetadata'
+  | 'loadstart'
+  | 'mozaudioavailable'
+  | 'pause'
+  | 'play'
+  | 'playing'
+  | 'progress'
+  | 'ratechange'
+  | 'seeked'
+  | 'seeking'
+  | 'stalled'
+  | 'suspend'
+  | 'timeupdate'
+  | 'volumechange'
+  | 'waiting';
 
 export type Events = Record<MediaEvent, Event> &
-  Record<'destroy' | 'listshow' | 'listhide' | 'listclear' | 'noticehide' | 'lrcshow' | 'lrchide', void> & {
+  Record<
+    'destroy' | 'listshow' | 'listhide' | 'listclear' | 'noticehide' | 'lrcshow' | 'lrchide',
+    void
+  > & {
     listswitch: { index: number };
     trackchange: { index: number; track: NormalizedTrack } | { index: null; track: null };
     listadd: { audios: Track | readonly Track[] };

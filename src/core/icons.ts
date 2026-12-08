@@ -15,21 +15,21 @@ import skip from '../assets/skip.svg';
 import lrc from '../assets/lrc.svg';
 
 const Icons = {
-    play: play,
-    pause: pause,
-    volumeUp: volumeUp,
-    volumeDown: volumeDown,
-    volumeOff: volumeOff,
-    orderRandom: orderRandom,
-    orderList: orderList,
-    menu: menu,
-    loopAll: loopAll,
-    loopOne: loopOne,
-    loopNone: loopNone,
-    loading: loading,
-    right: right,
-    skip: skip,
-    lrc: lrc,
+  play: play,
+  pause: pause,
+  volumeUp: volumeUp,
+  volumeDown: volumeDown,
+  volumeOff: volumeOff,
+  orderRandom: orderRandom,
+  orderList: orderList,
+  menu: menu,
+  loopAll: loopAll,
+  loopOne: loopOne,
+  loopNone: loopNone,
+  loading: loading,
+  right: right,
+  skip: skip,
+  lrc: lrc,
 };
 
 export default Icons;

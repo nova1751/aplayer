@@ -23,26 +23,45 @@ for (let i = 0; i < total; i++) {
 function wavUrl(frames: Int16Array<ArrayBuffer>) {
   const header = new ArrayBuffer(44);
   const view = new DataView(header);
-  const ascii = (offset: number, value: string) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
-  ascii(0, 'RIFF'); view.setUint32(4, 36 + frames.byteLength, true); ascii(8, 'WAVEfmt ');
-  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
-  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-  ascii(36, 'data'); view.setUint32(40, frames.byteLength, true);
+  const ascii = (offset: number, value: string) =>
+    [...value].forEach((c, i) => {
+      view.setUint8(offset + i, c.charCodeAt(0));
+    });
+  ascii(0, 'RIFF');
+  view.setUint32(4, 36 + frames.byteLength, true);
+  ascii(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  ascii(36, 'data');
+  view.setUint32(40, frames.byteLength, true);
   return URL.createObjectURL(new Blob([header, frames], { type: 'audio/wav' }));
 }
 
 const cuts = [0, 192727, 390773, total];
 const audio = ['第一段', '第二段', '第三段'].map((name, i) => ({
-  name, artist: '水面', url: wavUrl(master.subarray(cuts[i], cuts[i + 1])),
+  name,
+  artist: '水面',
+  url: wavUrl(master.subarray(cuts[i], cuts[i + 1])),
 }));
+const container = document.querySelector<HTMLElement>('#album');
+const reference = document.querySelector<HTMLAudioElement>('#whole');
+const version = document.querySelector<HTMLElement>('#version');
+if (!container || !reference || !version) throw new Error('Album audition markup is incomplete');
 const player = new APlayer({
-  container: document.querySelector<HTMLElement>('#album')!, gapless: { sampleRate: rate },
-  theme: '#367b69', order: 'list', loop: 'none', audio,
+  container,
+  gapless: { sampleRate: rate },
+  theme: '#367b69',
+  order: 'list',
+  loop: 'none',
+  audio,
 });
-const reference = document.querySelector<HTMLAudioElement>('#whole')!;
 reference.src = wavUrl(master);
 reference.volume = player.volume();
 player.on('play', () => reference.pause());
 reference.addEventListener('play', () => player.pause());
-document.querySelector<HTMLElement>('#version')!.textContent = 'APlayer ' + APlayer.version;
+version.textContent = `APlayer ${APlayer.version}`;

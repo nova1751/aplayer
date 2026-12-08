@@ -6,22 +6,37 @@ async function mount(page: Page, fixed = false) {
   await page.evaluate((fixed) => {
     const w = window;
     const form = document.createElement('form');
-    form.onsubmit = (event) => { event.preventDefault(); w.submitted = true; };
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      w.submitted = true;
+    };
     const container = document.querySelector<HTMLElement>('#player')!;
     container.before(form);
     form.append(container);
-    w.player = new w.APlayer({ container, fixed, preload: 'none', audio: [
-      { name: 'One', url: '/1.wav' }, { name: 'Two', url: '/2.wav' },
-    ] });
+    w.player = new w.APlayer({
+      container,
+      fixed,
+      preload: 'none',
+      audio: [
+        { name: 'One', url: '/1.wav' },
+        { name: 'Two', url: '/2.wav' },
+      ],
+    });
   }, fixed);
 }
 
 for (const fixed of [false, true]) {
-  test((fixed ? 'fixed' : 'inline') + ' controls preserve skin structure and support keyboard seeking', async ({ page }) => {
+  test(`${fixed ? 'fixed' : 'inline'} controls preserve skin structure and support keyboard seeking`, async ({
+    page,
+  }) => {
     await mount(page, fixed);
     const root = page.locator('#player');
-    const children = await root.locator(':scope > div').evaluateAll(nodes => nodes.map(n => n.className.split(' ')[0]));
-    expect(children).toEqual(fixed ? ['aplayer-list', 'aplayer-body', 'aplayer-lrc'] : ['aplayer-body', 'aplayer-list']);
+    const children = await root
+      .locator(':scope > div')
+      .evaluateAll((nodes) => nodes.map((n) => n.className.split(' ')[0]));
+    expect(children).toEqual(
+      fixed ? ['aplayer-list', 'aplayer-body', 'aplayer-lrc'] : ['aplayer-body', 'aplayer-list'],
+    );
     await expect(root.locator('.aplayer-lrc-contents')).toHaveCount(1);
     await expect(root.locator('button:not([type=button]),button:not([aria-label])')).toHaveCount(0);
     if (fixed) {
@@ -39,7 +54,12 @@ for (const fixed of [false, true]) {
       p.audio.dispatchEvent(new Event('durationchange'));
     });
     const slider = root.getByRole('slider', { name: 'Playback position' });
-    for (const [key, expected] of [['ArrowRight', '5'], ['End', '12'], ['ArrowLeft', '7'], ['Home', '0']]) {
+    for (const [key, expected] of [
+      ['ArrowRight', '5'],
+      ['End', '12'],
+      ['ArrowLeft', '7'],
+      ['Home', '0'],
+    ]) {
       await slider.press(key);
       await expect(slider).toHaveAttribute('aria-valuenow', expected);
       expect(await page.evaluate(() => window.player.audio.currentTime)).toBe(Number(expected));
@@ -61,7 +81,9 @@ test('subscriptions detach independently and unmount releases active drags', asy
     stop();
     p.list.switch(0);
     let seeks = 0;
-    p.seek = () => { seeks++; };
+    p.seek = () => {
+      seeks++;
+    };
     p.template.barWrap.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
     p.destroy();
     document.dispatchEvent(new MouseEvent('mouseup', { clientX: 0 }));
@@ -70,22 +92,36 @@ test('subscriptions detach independently and unmount releases active drags', asy
   expect(result).toEqual({ seen: [1, 1, 0], seeks: 0 });
 });
 
-test('storage accepts saved silence, malformed preferences and blocked writes', async ({ page }) => {
+test('storage accepts saved silence, malformed preferences and blocked writes', async ({
+  page,
+}) => {
   await mount(page);
   const volumes = await page.evaluate(() => {
     const w = window;
     w.player.destroy();
-    const make = () => new w.APlayer({ container: document.querySelector<HTMLElement>('#player')!, volume: 0.65, audio: [] });
+    const make = () =>
+      new w.APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        volume: 0.65,
+        audio: [],
+      });
     localStorage.setItem('aplayer-setting', '{"volume":0}');
     const saved = make();
-    const zero = saved.volume(); saved.destroy();
+    const zero = saved.volume();
+    saved.destroy();
     localStorage.setItem('aplayer-setting', '{');
     const invalid = make();
-    const fallback = invalid.volume(); invalid.destroy();
-    Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });
+    const fallback = invalid.volume();
+    invalid.destroy();
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new DOMException('blocked', 'SecurityError');
+      },
+    });
     const blocked = make();
     blocked.volume(0.25);
-    const value = blocked.volume(); blocked.destroy();
+    const value = blocked.volume();
+    blocked.destroy();
     return [zero, fallback, value];
   });
   expect(volumes).toEqual([0, 0.65, 0.25]);

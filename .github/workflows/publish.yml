@@ -22,11 +22,24 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version-file: .node-version
+      - name: Use the repository's npm version
+        working-directory: ${{ runner.temp }}
+        run: npm install --global "$(node -p "require(process.env.GITHUB_WORKSPACE + '/package.json').packageManager")"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-package
           path: release
+      - name: Verify the release attachment against the tested package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          file=(release/*.tgz)
+          name=$(basename "${file[0]}")
+          gh release download "$RELEASE_TAG" --pattern "$name" --dir "$RUNNER_TEMP/aplayer-release"
+          cmp "${file[0]}" "$RUNNER_TEMP/aplayer-release/$name"
       - name: Check for an identical published version
         id: registry
         run: node scripts/registry-state.ts release/*.tgz

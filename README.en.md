@@ -24,7 +24,7 @@ Import the default constructor from `@nova1751/aplayer` and load `@nova1751/apla
 | CommonJS | `require('@nova1751/aplayer')` returns the constructor |
 | Classic script tags | Load `dist/APlayer.min.css` and `dist/APlayer.min.js` to use the global `APlayer` |
 
-Before the first npm release, extract the `npm-package` CI artifact and run `npm install ./nova1751-aplayer-1.3.0.tgz`. After publication, use `npm install @nova1751/aplayer`. [Build artifacts](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [Releases](https://github.com/nova1751/aplayer/releases)
+Before the first npm release, extract the `npm-package` CI artifact and run `npm install ./nova1751-aplayer-1.3.1.tgz`. After publication, use `npm install @nova1751/aplayer`. [Build artifacts](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [Releases](https://github.com/nova1751/aplayer/releases)
 
 ## Playback
 
@@ -40,13 +40,15 @@ Remote lyrics are cancelled when switching tracks, clearing the queue or destroy
 
 ## Development
 
-Use Node.js 24, run `npm ci`, then install the three browser engines with `npx playwright install --with-deps chromium firefox webkit`. Headless Linux needs a working audio output, such as a PulseAudio null sink.
+Use the Node.js version in `.node-version` and npm version in `package.json`. Local development and CI share `package-lock.json`. Run `npm ci`, then install the three browser engines with `npx playwright install --with-deps chromium firefox webkit`. Headless Linux needs a working audio output, such as a PulseAudio null sink.
 
 | Command | Purpose |
 | --- | --- |
-| `npm run typecheck` | Strict checks for the library, tools and browser tests |
+| `npm run check` | Run Biome lint and formatting checks, strict TypeScript checks and unit tests |
+| `npm run format` | Format TypeScript and JSON files |
+| `npm run test:unit` | Check track normalization, subscriptions and time formatting with the Node.js test runner |
 | `npm run build` | Build all JavaScript entry points, styles and declarations |
-| `npm test` | Browser regression tests, including sample-by-sample album comparisons |
+| `npm test` | Unit and browser tests for sample-accurate playback, lyrics, keyboard navigation, lifecycle and axe accessibility checks |
 | `npm run test:package` | Install the tarball offline, verify its type exports and test the installed player |
 
 Push a version tag matching `package.json` to prepare a GitHub Release draft with the verified tarball. Publishing the release invokes the npm workflow using OIDC. [Release workflow](./.github/workflows/publish.yml)

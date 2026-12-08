@@ -24,7 +24,7 @@
 | CommonJS | `require('@nova1751/aplayer')` 返回构造函数 |
 | 传统网页 | 加载 `dist/APlayer.min.css` 和 `dist/APlayer.min.js`，使用全局 `APlayer` |
 
-npm 发布前可以下载 CI 中的 `npm-package` 构建产物，解压后用 `npm install ./nova1751-aplayer-1.3.0.tgz` 安装。发布后使用 `npm install @nova1751/aplayer`。[构建产物](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [版本记录](https://github.com/nova1751/aplayer/releases)
+npm 发布前可以下载 CI 中的 `npm-package` 构建产物，解压后用 `npm install ./nova1751-aplayer-1.3.1.tgz` 安装。发布后使用 `npm install @nova1751/aplayer`。[构建产物](https://github.com/nova1751/aplayer/actions/workflows/ci.yml) · [版本记录](https://github.com/nova1751/aplayer/releases)
 
 ## 播放模式
 
@@ -45,13 +45,15 @@ npm 发布前可以下载 CI 中的 `npm-package` 构建产物，解压后用 `n
 
 ## 开发与发布
 
-使用 Node.js 24。先运行 `npm ci`，再用 `npx playwright install --with-deps chromium firefox webkit` 安装测试浏览器。Linux 无声卡环境需要可用的音频输出，CI 使用 PulseAudio 虚拟输出。
+开发环境使用 `.node-version` 中的 Node.js 和 `package.json` 中的 npm 版本，本地和 CI 共用 `package-lock.json`。先运行 `npm ci`，再用 `npx playwright install --with-deps chromium firefox webkit` 安装测试浏览器。Linux 无声卡环境需要可用的音频输出，CI 使用 PulseAudio 虚拟输出。
 
 | 命令 | 验证内容 |
 | --- | --- |
-| `npm run typecheck` | 严格检查播放器、工具脚本和浏览器测试 |
+| `npm run check` | 检查 Biome 代码规范与格式、TypeScript 类型，并运行单元测试 |
+| `npm run format` | 统一 TypeScript 和 JSON 文件的格式 |
+| `npm run test:unit` | 使用 Node.js 测试运行器检查曲目信息、订阅和时间格式 |
 | `npm run build` | 生成 ESM、CommonJS、传统脚本、CSS 和类型声明 |
-| `npm test` | 运行播放、歌词、键盘操作和挂载生命周期测试 |
+| `npm test` | 运行单元测试和浏览器测试，覆盖无缝播放、歌词、键盘选曲、挂载与卸载，以及 axe 可访问性检查 |
 | `npm run test:package` | 打包并在临时项目中离线安装，验证类型入口并对安装后的包运行浏览器测试 |
 
 音频测试把同一段录音切成三首，在 Chromium、Firefox 和 WebKit 中逐帧比较播放器输出与完整录音。推送与包版本一致的 Git 标签后，CI 将验证过的安装包附到 GitHub Release 草稿。发布 Release 会触发 npm 发布工作流，使用 OIDC 认证。[发布流程](./.github/workflows/publish.yml)

@@ -411,7 +411,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                 right: 0;
                 bottom: 4px;
                 height: 17px;
-                color: #999;
+                color: #666;
                 font-size: 11px;
                 padding-left: 7px;
 
@@ -644,6 +644,18 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                     left: 0;
                     top: 5px;
                     cursor: pointer;
+                }
+                .aplayer-list-select {
+                    font: inherit;
+                    color: inherit;
+                    padding: 0;
+                    border: 0;
+                    background: transparent;
+                    cursor: pointer;
+                }
+                &:has(.aplayer-list-select:focus-visible) {
+                    outline: 2px solid currentColor;
+                    outline-offset: -2px;
                 }
                 .aplayer-list-index {
                     color: #666;

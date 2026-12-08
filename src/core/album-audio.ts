@@ -48,9 +48,13 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     super();
   }
 
-  private emit(name: string) { this.dispatchEvent(new Event(name)); }
+  private emit(name: string) {
+    this.dispatchEvent(new Event(name));
+  }
 
-  get src() { return this.current?.url ?? ''; }
+  get src() {
+    return this.current?.url ?? '';
+  }
   set src(url: string) {
     // APlayer selects the successor synchronously in its ended handler. Adopt the
     // node already sounding on the render thread; a manual switch starts at zero.
@@ -69,25 +73,47 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     if (this.playing) this.didStart();
   }
 
-  get currentSrc() { return this.native?.currentSrc || this.src; }
-  get duration() { return this.native?.duration ?? this.current?.buffer?.duration ?? 0; }
-  get readyState() { return this.native?.readyState ?? (this.current?.buffer ? 4 : 0); }
-  get paused() { return this.native?.paused ?? !this.playing; }
-  get seeking() { return this.native?.seeking ?? false; }
-  get ended() { return this.native?.ended ?? this.advancing; }
-  get playbackRate() { return this.native?.playbackRate ?? 1; }
+  get currentSrc() {
+    return this.native?.currentSrc || this.src;
+  }
+  get duration() {
+    return this.native?.duration ?? this.current?.buffer?.duration ?? 0;
+  }
+  get readyState() {
+    return this.native?.readyState ?? (this.current?.buffer ? 4 : 0);
+  }
+  get paused() {
+    return this.native?.paused ?? !this.playing;
+  }
+  get seeking() {
+    return this.native?.seeking ?? false;
+  }
+  get ended() {
+    return this.native?.ended ?? this.advancing;
+  }
+  get playbackRate() {
+    return this.native?.playbackRate ?? 1;
+  }
   get buffered() {
-    return this.native?.buffered ?? { length: this.current?.buffer ? 1 : 0, end: () => this.duration };
+    return (
+      this.native?.buffered ?? { length: this.current?.buffer ? 1 : 0, end: () => this.duration }
+    );
   }
   get currentTime() {
     if (this.native) return this.native.currentTime;
     const t = this.current;
     if (!t) return 0;
-    const elapsed = t.node && this.ctx ? Math.max(0, this.ctx.currentTime - t.startFrame / this.ctx.sampleRate) : 0;
+    const elapsed =
+      t.node && this.ctx
+        ? Math.max(0, this.ctx.currentTime - t.startFrame / this.ctx.sampleRate)
+        : 0;
     return Math.min(this.duration, t.offset + elapsed);
   }
   set currentTime(time: number) {
-    if (this.native) { this.native.currentTime = time; return; }
+    if (this.native) {
+      this.native.currentTime = time;
+      return;
+    }
     const t = this.current;
     if (!t || !Number.isFinite(time)) return;
     this.emit('seeking');
@@ -102,18 +128,31 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     this.emit('timeupdate');
     this.emit('seeked');
   }
-  get volume() { return this.level; }
-  set volume(value: number) { this.level = value; this.syncVolume(); }
-  get muted() { return this.silent; }
-  set muted(value: boolean) { this.silent = value; this.syncVolume(); }
+  get volume() {
+    return this.level;
+  }
+  set volume(value: number) {
+    this.level = value;
+    this.syncVolume();
+  }
+  get muted() {
+    return this.silent;
+  }
+  set muted(value: boolean) {
+    this.silent = value;
+    this.syncVolume();
+  }
 
   private syncVolume() {
     if (this.gain) this.gain.gain.value = this.silent ? 0 : this.level;
-    if (this.native) { this.native.volume = this.level; this.native.muted = this.silent; }
+    if (this.native) {
+      this.native.volume = this.level;
+      this.native.muted = this.silent;
+    }
   }
 
   private decode(t: Track, ctx: AudioContext) {
-    return t.loading ??= (async () => {
+    t.loading ??= (async () => {
       const signal = AbortSignal.any([t.request.signal, AbortSignal.timeout(20000)]);
       const response = await fetch(t.url, { signal });
       if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
@@ -122,6 +161,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       t.buffer = buffer;
       return buffer;
     })();
+    return t.loading;
   }
 
   async play() {
@@ -149,7 +189,9 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       const audio = new Audio();
       this.native = audio;
       for (const event of this.mediaEvents) {
-        audio.addEventListener(event, () => { if (this.native === audio) this.emit(event); });
+        audio.addEventListener(event, () => {
+          if (this.native === audio) this.emit(event);
+        });
       }
       this.syncVolume();
       audio.src = t.url;
@@ -170,16 +212,20 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   }
 
   private schedule(t: Track, boundary?: number) {
-    const ctx = this.ctx!;
+    const ctx = this.ctx;
+    if (!ctx || !this.gain || !t.buffer) throw new Error('Cannot schedule before audio is decoded');
     const node = ctx.createBufferSource();
-    node.buffer = t.buffer!;
-    node.connect(this.gain!);
+    node.buffer = t.buffer;
+    node.connect(this.gain);
     t.node = node;
     node.onended = () => {
       if (this.current !== t || t.node !== node) return;
       this.advancing = true;
-      try { this.emit('ended'); }
-      finally { this.advancing = false; }
+      try {
+        this.emit('ended');
+      } finally {
+        this.advancing = false;
+      }
     };
     // Assigning a large buffer can take time. Read the render clock afterwards.
     const now = ctx.currentTime * ctx.sampleRate;
@@ -197,17 +243,29 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     const t = this.current;
     const ctx = this.ctx;
     const url = this.nextUrl();
-    if (this.next?.url !== url) { release(this.next); this.next = undefined; }
+    if (this.next?.url !== url) {
+      release(this.next);
+      this.next = undefined;
+    }
     if (!url || !ctx || !t?.node || !t.buffer || this.next?.node) return;
-    const next = this.next ??= track(url);
+    this.next ??= track(url);
+    const next = this.next;
+    const length = t.buffer.length;
     // A single-track loop can share immutable PCM.
-    if (url === t.url) { next.buffer = t.buffer; next.loading = t.loading; }
-    void this.decode(next, ctx).then(() => {
-      if (this.current !== t || !t.node || this.next !== next || next.node) return;
-      const boundary = t.startFrame + t.buffer!.length - Math.round(t.offset * ctx.sampleRate);
-      // A late buffer is retained for APlayer's normal end-to-start transition.
-      this.schedule(next, boundary);
-    }).catch(() => { /* The selected track can try native playback at the boundary. */ });
+    if (url === t.url) {
+      next.buffer = t.buffer;
+      next.loading = t.loading;
+    }
+    void this.decode(next, ctx)
+      .then(() => {
+        if (this.current !== t || !t.node || this.next !== next || next.node) return;
+        const boundary = t.startFrame + length - Math.round(t.offset * ctx.sampleRate);
+        // A late buffer is retained for APlayer's normal end-to-start transition.
+        this.schedule(next, boundary);
+      })
+      .catch(() => {
+        /* The selected track can try native playback at the boundary. */
+      });
   }
 
   private didStart() {
@@ -220,12 +278,19 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     this.refreshNext();
   }
 
-  private stopTick() { window.clearInterval(this.tick); this.tick = undefined; }
+  private stopTick() {
+    window.clearInterval(this.tick);
+    this.tick = undefined;
+  }
 
   private releaseNative() {
     const audio = this.native;
     this.native = undefined;
-    if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
   }
 
   destroy() {
