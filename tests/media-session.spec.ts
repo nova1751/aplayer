@@ -180,7 +180,23 @@ test('the system media element carries one continuous mix and follows pause and 
       },
     });
   });
+  // Interrupt a pending receiver.play() and immediately start again on the same track.
+  await page.evaluate(() => {
+    document.querySelector('.aplayer-pic')!.addEventListener(
+      'click',
+      () => {
+        window.player.pause();
+        window.player.play();
+      },
+      { once: true },
+    );
+  });
   await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => [navigator.mediaSession.metadata?.title, window.player.audio.currentSrc]),
+    )
+    .toEqual(['First', '/native-fallback.wav?track=0']);
   await expect
     .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
     .toBe('Second');
