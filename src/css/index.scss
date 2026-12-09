@@ -431,16 +431,28 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                     vertical-align: middle;
                 }
 
+                @media (pointer: coarse) {
+                    gap: 0;
+
+                    .aplayer-time-inner {
+                        margin-inline-end: 3px;
+                    }
+
+                    // A 21px icon in a 25px target leaves 4px between adjacent icons.
+                    button.aplayer-icon {
+                        width: 21px;
+                        height: 21px;
+                        padding: 2px;
+                        margin-block: -2px;
+                    }
+                }
+
                 .aplayer-icon {
                     cursor: pointer;
                     transition: all 0.2s ease;
 
                     path {
                         fill: #666;
-                    }
-
-                    &.aplayer-icon-loop {
-                        margin-right: 2px;
                     }
 
                     &:hover {
@@ -753,11 +765,4 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     }
     .aplayer-info .aplayer-controller .aplayer-time { position: static; height: auto; padding: 0; }
     .aplayer-info .aplayer-controller .aplayer-bar-wrap { padding-block: 10px; }
-}
-
-@media (pointer: coarse) {
-    .aplayer:where(:not(.aplayer-fixed)) .aplayer-time button.aplayer-icon {
-        padding: 5px;
-        margin-block: -5px;
-    }
 }
