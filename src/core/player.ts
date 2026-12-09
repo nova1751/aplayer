@@ -20,6 +20,7 @@ const playerClasses = [
   'aplayer-withlist',
   'aplayer-mobile',
   'aplayer-arrow',
+  'aplayer-compact-controls',
   'aplayer-fixed',
   'aplayer-narrow',
   'aplayer-loading',
@@ -56,7 +57,10 @@ class APlayer {
   disableTimeupdate = false;
   mode: 'normal' | 'mini' = 'normal';
   randomOrder: number[];
-  readonly arrow: boolean;
+  get arrow(): boolean {
+    return this.container.offsetWidth <= 300;
+  }
+  private readonly layoutObserver: ResizeObserver;
   private readonly originalClasses: Set<string>;
   private readonly mediaListeners = new AbortController();
   private playRevision = 0;
@@ -86,10 +90,6 @@ class APlayer {
     if (utils.isMobile) {
       this.container.classList.add('aplayer-mobile');
     }
-    this.arrow = this.container.offsetWidth <= 300;
-    if (this.arrow) {
-      this.container.classList.add('aplayer-arrow');
-    }
 
     // save lrc
     if (this.options.lrcType === 2 || this.options.lrcType === true) {
@@ -105,16 +105,25 @@ class APlayer {
 
     if (this.options.fixed) {
       this.container.classList.add('aplayer-fixed');
-      this.template.body.style.width = `${this.template.body.offsetWidth - 18}px`;
-      // The template hides the controls only while the fixed body is measured.
-      this.template.info.style.display = '';
     }
     if (this.options.mini) {
       this.setMode('mini');
     }
-    if (this.template.info.offsetWidth < 200) {
-      this.template.time.classList.add('aplayer-time-narrow');
-    }
+    // Observe the embed itself: a sidebar or a previously hidden tab can change
+    // its width without resizing the window. Keep the legacy skin classes live.
+    this.layoutObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width;
+        if (entry.target === this.container) {
+          this.container.classList.toggle('aplayer-arrow', width <= 300);
+          this.container.classList.toggle('aplayer-compact-controls', width <= 360);
+        } else {
+          this.template.time.classList.toggle('aplayer-time-narrow', width < 200);
+        }
+      }
+    });
+    this.layoutObserver.observe(this.container, { box: 'border-box' });
+    this.layoutObserver.observe(this.template.info, { box: 'border-box' });
 
     if (this.options.lrcType) {
       this.lrc = new Lrc({
@@ -597,6 +606,7 @@ class APlayer {
     if (this.destroyed) return;
     this.destroyed = true;
     instances.delete(this);
+    this.layoutObserver.disconnect();
     this.mediaListeners.abort();
     this.cancelCustomSource();
     this.lrc?.clear();

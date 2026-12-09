@@ -88,7 +88,6 @@ class Template {
     if (this.options.fixed) {
       this.body.before(this.list);
       this.body.after(this.lrcWrap);
-      this.info.style.display = 'none';
     }
     this.list.classList.toggle('aplayer-list-hide', Boolean(this.options.listFolded));
     this.lrcButton.setAttribute('aria-pressed', String(Boolean(this.options.lrcType)));

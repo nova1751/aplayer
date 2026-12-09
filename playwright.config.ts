@@ -12,6 +12,8 @@ export default defineConfig({
       name: 'chromium',
       use: {
         ...devices['Desktop Chrome'],
+        // The full browser implements window focus changes between background tabs.
+        channel: 'chromium',
         launchOptions: { executablePath: process.env.CHROMIUM_PATH },
       },
     },
