@@ -101,6 +101,8 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
             margin: 0;
             z-index: 99;
             background: #fff;
+            box-sizing: border-box;
+            width: 100%;
             padding-right: 18px;
             transition: all 0.3s ease;
             max-width: 400px;
@@ -145,6 +147,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                 transform: scaleX(0);
             }
             .aplayer-body {
+                box-sizing: content-box;
                 width: $aplayer-height !important;
             }
 
@@ -188,14 +191,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     }
 
     &.aplayer-mobile {
-        .aplayer-icon-volume-down {
-            display: none;
-        }
-    }
-
-    &.aplayer-arrow {
-        .aplayer-icon-order,
-        .aplayer-icon-loop {
+        .aplayer-info .aplayer-controller .aplayer-volume-wrap {
             display: none;
         }
     }
@@ -254,6 +250,11 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     .aplayer-bar-wrap:focus-visible {
         outline: 2px solid currentColor;
         outline-offset: -2px;
+    }
+
+    &[data-aplayer-pointer-focus]:focus-visible,
+    [data-aplayer-pointer-focus]:focus-visible {
+        outline: none;
     }
 
     .aplayer-lrc-content {
@@ -363,6 +364,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                 cursor: pointer !important;
                 touch-action: none;
                 flex: 1;
+                min-width: 0;
 
                 &:hover {
                     .aplayer-bar .aplayer-played .aplayer-thumb {
@@ -411,6 +413,12 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
             }
 
             .aplayer-time {
+                display: flex;
+                flex: none;
+                align-items: center;
+                gap: 3px;
+                white-space: nowrap;
+                font-variant-numeric: tabular-nums;
                 position: relative;
                 right: 0;
                 bottom: 4px;
@@ -446,15 +454,6 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                     }
                 }
 
-                &.aplayer-time-narrow {
-                    .aplayer-icon-mode {
-                        display: none;
-                    }
-
-                    .aplayer-icon-menu {
-                        display: none;
-                    }
-                }
             }
 
             .aplayer-volume-wrap {
@@ -657,7 +656,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                     background: transparent;
                     cursor: pointer;
                 }
-                &:has(.aplayer-list-select:focus-visible) {
+                &:has(.aplayer-list-select:focus-visible:not([data-aplayer-pointer-focus])) {
                     outline: 2px solid currentColor;
                     outline-offset: -2px;
                 }
@@ -733,5 +732,32 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
     }
     100% {
         transform: rotate(360deg)
+    }
+}
+// Give the controls a full row under the artwork when the embed is narrow.
+// Keep the fixed and intentionally minimized layouts independent.
+.aplayer:where(.aplayer-compact-controls:not(.aplayer-fixed, .aplayer-narrow)) {
+    .aplayer-body {
+        display: grid;
+        grid-template: "cover title" auto "cover lyrics" 1fr "controls controls" auto / auto minmax(0, 1fr);
+    }
+    .aplayer-info { display: contents; }
+    .aplayer-pic { grid-area: cover; }
+    .aplayer-info .aplayer-music { grid-area: title; margin: 10px 7px 0 12px; }
+    .aplayer-lrc { grid-area: lyrics; align-self: center; margin: 0 7px; }
+    .aplayer-info .aplayer-controller {
+        grid-area: controls;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 7px;
+    }
+    .aplayer-info .aplayer-controller .aplayer-time { position: static; height: auto; padding: 0; }
+    .aplayer-info .aplayer-controller .aplayer-bar-wrap { padding-block: 10px; }
+}
+
+@media (pointer: coarse) {
+    .aplayer:where(:not(.aplayer-fixed)) .aplayer-time button.aplayer-icon {
+        padding: 5px;
+        margin-block: -5px;
     }
 }

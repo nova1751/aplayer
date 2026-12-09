@@ -1,6 +1,6 @@
 {
   "name": "@nova1751/aplayer",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "APlayer with optional sample-accurate gapless album playback using Web Audio",
   "license": "MIT",
   "repository": {

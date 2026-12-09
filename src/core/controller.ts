@@ -16,6 +16,7 @@ class Controller {
     // A drag can outlive the element when a router unmounts the player.
     this.listeners = new AbortController();
 
+    this.bindFocusIndicators();
     this.initPlayButton();
     this.initPlayBar();
     this.initOrderButton();
@@ -31,6 +32,76 @@ class Controller {
 
   destroy() {
     this.listeners.abort();
+  }
+
+  private bindFocusIndicators() {
+    const root = this.player.container;
+    const marker = 'data-aplayer-pointer-focus';
+    let restore: Element | null = null;
+    const options = { capture: true, signal: this.listeners.signal };
+    root.addEventListener(
+      'focusin',
+      ({ target }) => {
+        if (
+          target instanceof Element &&
+          (target === restore || !target.matches(':focus-visible'))
+        ) {
+          target.setAttribute(marker, '');
+        }
+        restore = null;
+      },
+      options,
+    );
+    root.addEventListener(
+      'pointerdown',
+      ({ target, button, isPrimary }) => {
+        // Pressing an already focused control produces no new focusin event.
+        const el = root.ownerDocument.activeElement;
+        if (
+          button === 0 &&
+          isPrimary &&
+          target instanceof Node &&
+          el &&
+          root.contains(el) &&
+          el.contains(target)
+        ) {
+          el.setAttribute(marker, '');
+        }
+      },
+      options,
+    );
+    root.addEventListener(
+      'focusout',
+      ({ target, relatedTarget }) => {
+        if (!(target instanceof Element)) return;
+        restore =
+          !relatedTarget && !root.ownerDocument.hasFocus() && target.hasAttribute(marker)
+            ? target
+            : null;
+        target.removeAttribute(marker);
+      },
+      options,
+    );
+    root.addEventListener(
+      'keydown',
+      ({ target, key, ctrlKey, altKey, metaKey }) => {
+        // Media keys and browser shortcuts can change :focus-visible without
+        // moving focus. Show the ring again when the user operates the control.
+        if (
+          target instanceof Element &&
+          !ctrlKey &&
+          !altKey &&
+          !metaKey &&
+          /^(Tab|Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down)|Enter| )$/.test(key)
+        ) {
+          target.removeAttribute(marker);
+        }
+      },
+      options,
+    );
+    this.listeners.signal.addEventListener('abort', () => root.removeAttribute(marker), {
+      once: true,
+    });
   }
 
   private bindDrag(target: HTMLElement, { start, move, end }: DragHandlers) {

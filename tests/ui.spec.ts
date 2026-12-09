@@ -165,3 +165,108 @@ test('both embedded lyric rows fit and scroll by a full line @mobile', async ({ 
   expect(rows.spare).toBeGreaterThanOrEqual(-0.5);
   expect(rows.height).toBeGreaterThanOrEqual(18);
 });
+
+test('media keys preserve pointer and keyboard focus across tab switches', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'CDP controls real window focus for this regression.');
+  await mount(page);
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  const other = await page.context().newPage();
+  const otherSession = await page.context().newCDPSession(other);
+  await otherSession.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  await page.bringToFront();
+  const slider = page.getByRole('slider');
+  for (const outline of ['none', 'solid']) {
+    await slider.click();
+    if (outline === 'solid') await slider.press('ArrowRight');
+    await page.keyboard.press('MediaTrackNext');
+    await expect(slider).toBeFocused();
+    await expect(slider).toHaveCSS('outline-style', outline);
+    await other.bringToFront();
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(false);
+    await page.bringToFront();
+    await expect(slider).toBeFocused();
+    await page.keyboard.press('MediaPlayPause');
+    await expect(slider).toHaveCSS('outline-style', outline);
+  }
+  await slider.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  await expect(slider).toBeFocused();
+  await expect(slider).toHaveCSS('outline-style', 'solid');
+  const title = page.locator('.aplayer-list-select').first();
+  await title.click();
+  await page.keyboard.press('MediaTrackPrevious');
+  await expect(title).toBeFocused();
+  await expect(page.locator('.aplayer-list li').first()).toHaveCSS('outline-style', 'none');
+  await title.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('.aplayer-list li').first()).toHaveCSS('outline-style', 'solid');
+});
+
+test('a playlist mounted hidden adapts its controls as the same container resizes @mobile', async ({
+  page,
+  isMobile,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const container = document.querySelector<HTMLElement>('#player')!;
+    container.style.display = 'none';
+    window.player = new window.APlayer({
+      container,
+      lrcType: 1,
+      preload: 'none',
+      audio: [{ url: '/1.wav' }, { url: '/2.wav' }],
+    });
+    container.style.removeProperty('display');
+  });
+  const root = page.locator('#player');
+  const menu = root.getByRole('button', { name: 'Playlist' });
+  const shuffle = root.getByRole('button', { name: 'Shuffle' });
+  for (const width of [270, 800, 320]) {
+    await root.evaluate((el, width) => {
+      el.style.width = `${width}px`;
+    }, width);
+    await expect(shuffle).toBeVisible();
+    const cover = (await root.locator('.aplayer-pic').boundingBox())!;
+    await expect
+      .poll(async () => {
+        const seek = (await root.getByRole('slider').boundingBox())!;
+        return seek.y >= cover.y + cover.height;
+      })
+      .toBe(width <= 360);
+    const clock = (await root.locator('.aplayer-time-inner').boundingBox())!;
+    const seek = (await root.getByRole('slider').boundingBox())!;
+    expect(seek.width).toBeGreaterThan(24);
+    const bounds = (await root.boundingBox())!;
+    for (const button of [shuffle, root.getByRole('button', { name: /^Repeat/ }), menu]) {
+      const rect = (await button.boundingBox())!;
+      expect(Math.abs(rect.y + rect.height / 2 - clock.y - clock.height / 2)).toBeLessThan(2);
+      expect(rect.x + rect.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      if (isMobile) expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(24);
+    }
+    if (isMobile) await menu.tap();
+    else await menu.click();
+    await expect(menu).toHaveAttribute('aria-expanded', 'false');
+    await menu.press('Enter');
+    await expect(menu).toHaveAttribute('aria-expanded', 'true');
+  }
+});
+
+test('the expanded fixed player follows the viewport after mounting on a narrow screen', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 280, height: 700 });
+  await mount(page, true);
+  const root = page.locator('#player');
+  await root.getByRole('button', { name: 'Toggle compact player' }).click();
+  const body = root.locator('.aplayer-body');
+  for (const width of [280, 900, 320]) {
+    await page.setViewportSize({ width, height: 700 });
+    await expect.poll(async () => (await body.boundingBox())?.width).toBe(Math.min(width, 400));
+    await expect(root.getByRole('button', { name: 'Shuffle' })).toBeVisible();
+  }
+});
