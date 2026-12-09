@@ -270,3 +270,59 @@ test('the expanded fixed player follows the viewport after mounting on a narrow 
     await expect(root.getByRole('button', { name: 'Shuffle' })).toBeVisible();
   }
 });
+
+test('fixed and embedded touch controls have compact gaps and distinct tap targets @mobile', async ({
+  page,
+  isMobile,
+}) => {
+  test.skip(!isMobile, 'Touch layout');
+  for (const fixed of [false, true]) {
+    await page.setViewportSize({ width: 320, height: 812 });
+    await mount(page, fixed);
+    const root = page.locator('#player');
+    if (fixed) await root.getByRole('button', { name: 'Toggle compact player' }).tap();
+    const shuffle = root.getByRole('button', { name: 'Shuffle' });
+    const repeat = root.getByRole('button', { name: /^Repeat/ });
+    const menu = root.getByRole('button', { name: 'Playlist' });
+    for (const [width, height] of [
+      [320, 812],
+      [844, 390],
+      [375, 812],
+    ]) {
+      await page.setViewportSize({ width, height });
+      if (fixed)
+        await expect
+          .poll(async () => (await root.locator('.aplayer-body').boundingBox())?.width)
+          .toBe(Math.min(width, 400));
+      // The playlist button shares the transport row in the fixed player.
+      const rows = fixed
+        ? [
+            [shuffle, repeat],
+            [root.getByRole('button', { name: 'Next track' }), menu],
+          ]
+        : [[shuffle, repeat, menu]];
+      for (const row of rows) {
+        let previous: { buttonRight: number; iconRight: number } | undefined;
+        for (const btn of row) {
+          const hit = (await btn.boundingBox())!;
+          const icon = (await btn.locator('svg').boundingBox())!;
+          expect(Math.min(hit.width, hit.height)).toBeGreaterThanOrEqual(25);
+          if (previous) {
+            expect(hit.x).toBeGreaterThanOrEqual(previous.buttonRight - 0.5);
+            expect(icon.x - previous.iconRight).toBeCloseTo(4, 0);
+          }
+          previous = { buttonRight: hit.x + hit.width, iconRight: icon.x + icon.width };
+        }
+      }
+      for (const [btn, attr] of [
+        [shuffle, 'aria-pressed'],
+        [repeat, 'aria-label'],
+        [menu, 'aria-expanded'],
+      ] as const) {
+        const before = await btn.getAttribute(attr);
+        await btn.tap();
+        await expect(btn).not.toHaveAttribute(attr, before!);
+      }
+    }
+  }
+});
