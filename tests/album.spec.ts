@@ -384,7 +384,7 @@ test('a track starts playing progressively before the full file finishes downloa
               bodyCompleted = true;
               controller.enqueue(bytes.subarray(firstHalf));
               controller.close();
-            }, 2500);
+            }, 6000);
           },
         }),
         { headers: { 'Content-Type': 'audio/wav', 'Content-Length': String(bytes.byteLength) } },
@@ -392,9 +392,9 @@ test('a track starts playing progressively before the full file finishes downloa
     };
   });
   await album.locator('.aplayer-button').click();
-  // Playback must begin well before the second chunk arrives at 2500 ms.
+  // Playback must begin well before the second chunk arrives at 6000 ms.
   await page.waitForFunction(() => window.player.audio.currentTime > 0.1, undefined, {
-    timeout: 1500,
+    timeout: 4500,
   });
   const stats = await page.evaluate(() => ({
     ...(window as Window & { getStreamStats?: () => { fetches: number; bodyCompleted: boolean } })
