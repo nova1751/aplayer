@@ -46,23 +46,27 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
       class Tap extends AudioWorkletProcessor {
         constructor() {
           super();
-          this.written = 0;
-          this.started = false;
+          this.actualWritten = 0;
+          this.controlWritten = 0;
+          this.actualStarted = false;
+          this.controlStarted = false;
           this.actual = new Float32Array(${total}).fill(NaN);
           this.control = new Float32Array(${total}).fill(NaN);
         }
         process(inputs, outputs) {
-          for (let i = 0; i < outputs[0][0].length && this.written < ${total}; i++) {
+          for (let i = 0; i < outputs[0][0].length; i++) {
             const actual = inputs[0][0]?.[i] ?? 0;
             const control = inputs[1][0]?.[i] ?? 0;
-            // The fixture starts at a nonzero sample. Capture the first sound on
-            // either input, including any output that precedes the reference.
-            if (!this.started && actual === 0 && control === 0) continue;
-            this.started = true;
-            this.actual[this.written] = actual;
-            this.control[this.written++] = control;
+            if (!this.actualStarted && actual !== 0) this.actualStarted = true;
+            if (this.actualStarted && this.actualWritten < ${total}) {
+              this.actual[this.actualWritten++] = actual;
+            }
+            if (!this.controlStarted && control !== 0) this.controlStarted = true;
+            if (this.controlStarted && this.controlWritten < ${total}) {
+              this.control[this.controlWritten++] = control;
+            }
           }
-          if (this.written < ${total}) return true;
+          if (this.actualWritten < ${total} || this.controlWritten < ${total}) return true;
           this.port.postMessage([this.actual, this.control], [this.actual.buffer, this.control.buffer]);
           return false;
         }
@@ -89,20 +93,12 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
           });
           return gain;
         }
-        override createBufferSource() {
-          const node = super.createBufferSource();
-          const start = node.start.bind(node);
-          node.start = (when = 0, offset = 0) => {
-            if (this.reference) {
-              this.reference.start(when, offset);
-              this.reference = undefined;
-            }
-            start(when, offset);
-          };
-          return node;
-        }
         override async resume() {
           await Promise.all([super.resume(), this.connected]);
+          if (this.reference) {
+            this.reference.start();
+            this.reference = undefined;
+          }
         }
       };
     },
@@ -361,4 +357,164 @@ test('a progressing cold download keeps sample-accurate playback past four secon
     timeout: 10000,
   });
   expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-album/track-0.wav');
+});
+
+test('a track starts playing progressively before the full file finishes downloading', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 4, rate]);
+  await page.evaluate(() => {
+    let fetches = 0;
+    let bodyCompleted = false;
+    Object.assign(window, {
+      getStreamStats: () => ({ fetches, bodyCompleted }),
+    });
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (!String(input).endsWith('track-0.wav')) return response;
+      fetches++;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const firstHalf = 44 + 44100; // 0.5 seconds of 16-bit mono WAV
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes.subarray(0, firstHalf));
+            setTimeout(() => {
+              bodyCompleted = true;
+              controller.enqueue(bytes.subarray(firstHalf));
+              controller.close();
+            }, 2500);
+          },
+        }),
+        { headers: { 'Content-Type': 'audio/wav', 'Content-Length': String(bytes.byteLength) } },
+      );
+    };
+  });
+  await album.locator('.aplayer-button').click();
+  // Playback must begin well before the second chunk arrives at 2500 ms.
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1, undefined, {
+    timeout: 1500,
+  });
+  const stats = await page.evaluate(() => ({
+    ...(window as Window & { getStreamStats?: () => { fetches: number; bodyCompleted: boolean } })
+      .getStreamStats!(),
+    src: window.player.audio.currentSrc,
+    duration: window.player.duration,
+  }));
+  expect(stats.fetches).toBe(1);
+  expect(stats.bodyCompleted).toBe(false);
+  expect(stats.src).toBe('/test-album/track-0.wav');
+  expect(Math.round(stats.duration)).toBe(4);
+});
+
+test('pausing keeps a preloaded successor without redownloading it', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  let nextLoads = 0;
+  page.on('request', (req) => {
+    if (req.url().endsWith('track-1.wav')) nextLoads++;
+  });
+  await album.locator('.aplayer-button').click();
+  await expect.poll(() => nextLoads).toBe(1);
+  await page.evaluate(() => window.player.pause());
+  await page.waitForTimeout(200);
+  await page.evaluate(() => window.player.play());
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2', { timeout: 5000 });
+  expect(nextLoads).toBe(1);
+});
+
+test('compressed FLAC tracks stream progressively through WebCodecs AudioDecoder', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'WebCodecs FLAC verification targets Chromium');
+  await page.goto('/');
+  const supported = await page.evaluate(async () => {
+    if (typeof AudioDecoder !== 'function') return false;
+    const header = new Uint8Array(42);
+    header.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
+    const v = new DataView(header.buffer, 8, 34);
+    v.setUint16(0, 192, false);
+    v.setUint16(2, 192, false);
+    header[18] = (44100 >> 12) & 0xff;
+    header[19] = (44100 >> 4) & 0xff;
+    header[20] = (44100 & 0x0f) << 4;
+    header[21] = 0xf0;
+    const res = await AudioDecoder.isConfigSupported({
+      codec: 'flac',
+      sampleRate: 44100,
+      numberOfChannels: 1,
+      description: header,
+    });
+    return !!res.supported;
+  });
+  test.skip(!supported, 'WebCodecs FLAC decoder not available in this build');
+
+  const { flacCrc8, flacCrc16 } = await import('../src/core/streaming/flac-demuxer.ts');
+  const buildFlac = (frameCount: number, value: number) => {
+    const blockSize = 192;
+    const totalSamples = frameCount * blockSize;
+    const header = new Uint8Array(42);
+    header.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
+    const hv = new DataView(header.buffer, 8, 34);
+    hv.setUint16(0, blockSize, false);
+    hv.setUint16(2, blockSize, false);
+    header[18] = (44100 >> 12) & 0xff;
+    header[19] = (44100 >> 4) & 0xff;
+    header[20] = (44100 & 0x0f) << 4;
+    header[21] = 0xf0 | Math.floor(totalSamples / 0x100000000);
+    hv.setUint32(14, totalSamples >>> 0, false);
+
+    const encodeUtf8 = (n: number): number[] => {
+      if (n < 0x80) return [n];
+      if (n < 0x800) return [0xc0 | (n >> 6), 0x80 | (n & 0x3f)];
+      return [0xe0 | (n >> 12), 0x80 | ((n >> 6) & 0x3f), 0x80 | (n & 0x3f)];
+    };
+
+    const chunks: Uint8Array[] = [header];
+    for (let idx = 0; idx < frameCount; idx++) {
+      const raw = [0xff, 0xf8, (1 << 4) | 9, 4 << 1, ...encodeUtf8(idx)];
+      raw.push(flacCrc8(Uint8Array.from(raw), 0, raw.length));
+      raw.push(0x00, (value >> 8) & 0xff, value & 0xff);
+      const body = Uint8Array.from(raw);
+      const crc16 = flacCrc16(body, 0, body.length);
+      const full = new Uint8Array(body.length + 2);
+      full.set(body, 0);
+      full[body.length] = (crc16 >> 8) & 0xff;
+      full[body.length + 1] = crc16 & 0xff;
+      chunks.push(full);
+    }
+    const out = Buffer.concat(chunks);
+    return out;
+  };
+
+  // ~0.52s each (120 * 192 = 23040 samples @ 44100 Hz)
+  await page.route('**/test-flac/track-0.flac', (route) =>
+    route.fulfill({ body: buildFlac(120, 400), contentType: 'audio/flac' }),
+  );
+  await page.route('**/test-flac/track-1.flac', (route) =>
+    route.fulfill({ body: buildFlac(120, -400), contentType: 'audio/flac' }),
+  );
+
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      preload: 'none',
+      audio: [
+        { name: 'FLAC 1', url: '/test-flac/track-0.flac' },
+        { name: 'FLAC 2', url: '/test-flac/track-1.flac' },
+      ],
+    });
+    Object.assign(window, { player });
+  });
+
+  const root = page.locator('#player');
+  await root.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.05);
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-flac/track-0.flac');
+  await expect(root.locator('.aplayer-title')).toHaveText('FLAC 2', { timeout: 5000 });
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-flac/track-1.flac');
 });

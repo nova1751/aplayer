@@ -1,0 +1,392 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { detectContainer } from '../../src/core/streaming/sniff.ts';
+import { FlacDemuxer, flacCrc8, flacCrc16 } from '../../src/core/streaming/flac-demuxer.ts';
+import { Mp3Demuxer } from '../../src/core/streaming/mp3-demuxer.ts';
+import { Mp4Demuxer } from '../../src/core/streaming/mp4-demuxer.ts';
+import { StreamingResampler } from '../../src/core/streaming/resampler.ts';
+import { decodePcmPacket, WavDemuxer } from '../../src/core/streaming/wav-demuxer.ts';
+
+function buildWav(samples: number[], sampleRate = 44100, extraChunk = false): Uint8Array {
+  const junk = extraChunk ? 12 : 0; // 'JUNK' + size(4) + 4 bytes
+  const dataSize = samples.length * 2;
+  const buf = new Uint8Array(44 + junk + dataSize);
+  const view = new DataView(buf.buffer);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) buf[off + i] = s.charCodeAt(i);
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, buf.byteLength - 8, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  let off = 36;
+  if (extraChunk) {
+    writeStr(off, 'JUNK');
+    view.setUint32(off + 4, 4, true);
+    off += 12;
+  }
+  writeStr(off, 'data');
+  view.setUint32(off + 4, dataSize, true);
+  off += 8;
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(off + i * 2, samples[i], true);
+  }
+  return buf;
+}
+
+function buildMp3Frame(payloadTag?: {
+  frames: number;
+  bytes: number;
+  delay: number;
+  padding: number;
+}): Uint8Array {
+  // MPEG-1 Layer III, 128 kbps (idx 9), 44100 Hz (idx 0), padding=0, mono (mode 3)
+  // Frame length = floor(144000 * 128 / 44100) = 417 bytes
+  const frame = new Uint8Array(417);
+  frame[0] = 0xff;
+  frame[1] = 0xfb; // MPEG1 Layer III, no CRC
+  frame[2] = 0x90; // 128 kbps, 44100 Hz, padding 0
+  frame[3] = 0xc0; // mono
+  if (payloadTag) {
+    const off = 4 + 17; // mono MPEG-1 side info = 17
+    frame.set([0x58, 0x69, 0x6e, 0x67], off); // 'Xing'
+    const view = new DataView(frame.buffer);
+    view.setUint32(off + 4, 0x07, false); // frames + bytes + toc
+    view.setUint32(off + 8, payloadTag.frames, false);
+    view.setUint32(off + 12, payloadTag.bytes, false);
+    for (let i = 0; i < 100; i++) frame[off + 16 + i] = Math.min(255, Math.round((i / 100) * 256));
+    const lameOff = off + 116;
+    frame.set([0x4c, 0x41, 0x4d, 0x45, 0x33, 0x2e, 0x31, 0x30, 0x30], lameOff); // LAME3.100
+    frame[lameOff + 21] = (payloadTag.delay >> 4) & 0xff;
+    frame[lameOff + 22] = ((payloadTag.delay & 0x0f) << 4) | ((payloadTag.padding >> 8) & 0x0f);
+    frame[lameOff + 23] = payloadTag.padding & 0xff;
+  }
+  return frame;
+}
+
+/** Build a minimal spec-valid native FLAC stream with CONSTANT 16-bit mono frames. */
+function buildMinimalFlac(frameValues: number[], blockSize = 192, sampleRate = 44100): Uint8Array {
+  const totalSamples = frameValues.length * blockSize;
+  const header = new Uint8Array(4 + 4 + 34);
+  header.set([0x66, 0x4c, 0x61, 0x43], 0); // 'fLaC'
+  header[4] = 0x80; // isLast=1, type=0 (STREAMINFO)
+  header[5] = 0;
+  header[6] = 0;
+  header[7] = 34;
+  const hv = new DataView(header.buffer, 8, 34);
+  hv.setUint16(0, blockSize, false);
+  hv.setUint16(2, blockSize, false);
+  // 44100 (0xAC44), 1 channel (0), 16 bits (15), totalSamples
+  header[8 + 10] = (sampleRate >> 12) & 0xff;
+  header[8 + 11] = (sampleRate >> 4) & 0xff;
+  header[8 + 12] = ((sampleRate & 0x0f) << 4) | (0 << 1) | ((15 >> 4) & 1);
+  header[8 + 13] = ((15 & 0x0f) << 4) | Math.floor(totalSamples / 0x100000000);
+  hv.setUint32(14, totalSamples >>> 0, false);
+
+  const frames: Uint8Array[] = [];
+  for (let idx = 0; idx < frameValues.length; idx++) {
+    // Fixed blocksize 192 (bsCode=1), sampleRate 44100 (srCode=9), 1ch (0), 16-bit (4)
+    const raw: number[] = [
+      0xff,
+      0xf8,
+      (1 << 4) | 9,
+      (0 << 4) | (4 << 1),
+      idx, // UTF-8 frame number (< 128)
+    ];
+    const hBuf = Uint8Array.from(raw);
+    raw.push(flacCrc8(hBuf, 0, hBuf.length));
+    // Subframe: 0-bit pad, type=0 (CONSTANT, 6 bits), wasted=0 (1 bit) -> byte 0x00, then 16-bit signed value
+    const val = frameValues[idx] & 0xffff;
+    raw.push(0x00, (val >> 8) & 0xff, val & 0xff);
+    const body = Uint8Array.from(raw);
+    const crc16 = flacCrc16(body, 0, body.length);
+    const full = new Uint8Array(body.length + 2);
+    full.set(body, 0);
+    full[body.length] = (crc16 >> 8) & 0xff;
+    full[body.length + 1] = crc16 & 0xff;
+    frames.push(full);
+  }
+
+  const totalLen = header.length + frames.reduce((s, f) => s + f.length, 0);
+  const out = new Uint8Array(totalLen);
+  out.set(header, 0);
+  let pos = header.length;
+  for (const f of frames) {
+    out.set(f, pos);
+    pos += f.length;
+  }
+  return out;
+}
+
+function box(type: string, ...parts: Uint8Array[]): Uint8Array {
+  const payloadLen = parts.reduce((s, p) => s + p.byteLength, 0);
+  const out = new Uint8Array(8 + payloadLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.byteLength, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function u32(val: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, val >>> 0, false);
+  return b;
+}
+
+function buildMinimalMp4(samples: Uint8Array[], moovAtEnd = false): Uint8Array {
+  const ftyp = box('ftyp', new Uint8Array([0x4d, 0x34, 0x41, 0x20, 0, 0, 0, 0]));
+  const mdatPayload = new Uint8Array(samples.reduce((s, x) => s + x.byteLength, 0));
+  let mp = 0;
+  for (const s of samples) {
+    mdatPayload.set(s, mp);
+    mp += s.byteLength;
+  }
+  const mdat = box('mdat', mdatPayload);
+
+  const makeMoov = (firstSampleOffset: number) => {
+    const mvhd = box('mvhd', new Uint8Array(12), u32(1000), u32(1000));
+    const mdhd = box('mdhd', new Uint8Array(12), u32(44100), u32(samples.length * 1024));
+    const hdlr = box(
+      'hdlr',
+      new Uint8Array(8),
+      new Uint8Array([0x73, 0x6f, 0x75, 0x6e]), // 'soun'
+      new Uint8Array(12),
+    );
+    // Minimal esds with objectType=0x40 (AAC) and 2-byte ASC (AAC-LC, 44100 Hz idx=4, stereo ch=2)
+    const asc = new Uint8Array([0x12, 0x10]);
+    const esds = box(
+      'esds',
+      new Uint8Array([
+        0,
+        0,
+        0,
+        0,
+        0x03,
+        23,
+        0,
+        0,
+        0,
+        0x04,
+        15,
+        0x40,
+        0x15,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x05,
+        2,
+        asc[0],
+        asc[1],
+      ]),
+    );
+    const mp4aHead = new Uint8Array(28);
+    const mp4aView = new DataView(mp4aHead.buffer);
+    mp4aView.setUint16(16, 2, false); // channels
+    mp4aView.setUint16(24, 44100, false); // sampleRate
+    const mp4a = box('mp4a', mp4aHead, esds);
+    const stsd = box('stsd', u32(0), u32(1), mp4a);
+    const stts = box('stts', u32(0), u32(1), u32(samples.length), u32(1024));
+    const stsc = box('stsc', u32(0), u32(1), u32(1), u32(samples.length), u32(1));
+    const stszEntries = new Uint8Array(samples.length * 4);
+    const szv = new DataView(stszEntries.buffer);
+    for (const [i, s] of samples.entries()) szv.setUint32(i * 4, s.byteLength, false);
+    const stsz = box('stsz', u32(0), u32(0), u32(samples.length), stszEntries);
+    const stco = box('stco', u32(0), u32(1), u32(firstSampleOffset));
+    const stbl = box('stbl', stsd, stts, stsc, stsz, stco);
+    const minf = box('minf', stbl);
+    const mdia = box('mdia', mdhd, hdlr, minf);
+    // elst: skip 2112 priming samples, valid duration = 50ms
+    const elst = box('elst', u32(0), u32(1), u32(50), u32(2112), u32(0x00010000));
+    const edts = box('edts', elst);
+    const trak = box('trak', edts, mdia);
+    return box('moov', mvhd, trak);
+  };
+
+  if (moovAtEnd) {
+    const moov = makeMoov(ftyp.byteLength + 8);
+    const out = new Uint8Array(ftyp.byteLength + mdat.byteLength + moov.byteLength);
+    out.set(ftyp, 0);
+    out.set(mdat, ftyp.byteLength);
+    out.set(moov, ftyp.byteLength + mdat.byteLength);
+    return out;
+  }
+
+  const probeMoov = makeMoov(0);
+  const moov = makeMoov(ftyp.byteLength + probeMoov.byteLength + 8);
+  const out = new Uint8Array(ftyp.byteLength + moov.byteLength + mdat.byteLength);
+  out.set(ftyp, 0);
+  out.set(moov, ftyp.byteLength);
+  out.set(mdat, ftyp.byteLength + moov.byteLength);
+  return out;
+}
+
+test('WavDemuxer streams arbitrary byte splits with extra RIFF chunks and exact seek', () => {
+  const pcmIn = [0, 16384, -16384, 32767, -32768, 1024, -1024, 512];
+  const wav = buildWav(pcmIn, 44100, true);
+  assert.equal(detectContainer(wav), 'wav');
+
+  const demuxer = new WavDemuxer(wav.byteLength);
+  const decoded: number[] = [];
+  // Feed 7 bytes at a time to exercise mid-header and mid-sample boundaries.
+  for (let i = 0; i < wav.byteLength; i += 7) {
+    for (const pkt of demuxer.push(wav.subarray(i, Math.min(wav.byteLength, i + 7)))) {
+      assert.ok(demuxer.format);
+      const ch = decodePcmPacket(pkt.data, demuxer.format);
+      for (const v of ch[0]) decoded.push(Math.round(v * 32768));
+    }
+  }
+  assert.ok(demuxer.format);
+  assert.equal(demuxer.format.sampleRate, 44100);
+  assert.equal(demuxer.format.totalFrames, pcmIn.length);
+  assert.deepEqual(decoded, pcmIn);
+
+  const plan = demuxer.seekPlan(4 / 44100);
+  assert.ok(plan);
+  assert.equal(plan.targetSample, 4);
+  assert.equal(plan.byteOffset, demuxer.format.dataOffset + 8);
+});
+
+test('Mp3Demuxer skips ID3v2, extracts Xing/LAME gapless metadata and strips ID3v1', () => {
+  const id3v2 = new Uint8Array(15);
+  id3v2.set([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 5], 0); // 10 + 5 = 15 bytes
+  const xingFrame = buildMp3Frame({ frames: 10, bytes: 417 * 10, delay: 576, padding: 1100 });
+  const audioFrame1 = buildMp3Frame();
+  const audioFrame2 = buildMp3Frame();
+  const id3v1 = new Uint8Array(128);
+  id3v1.set([0x54, 0x41, 0x47], 0); // 'TAG'
+
+  const stream = new Uint8Array(
+    id3v2.length + xingFrame.length + audioFrame1.length + audioFrame2.length + id3v1.length,
+  );
+  let off = 0;
+  for (const part of [id3v2, xingFrame, audioFrame1, audioFrame2, id3v1]) {
+    stream.set(part, off);
+    off += part.length;
+  }
+
+  assert.equal(detectContainer(stream), 'mp3');
+  const demuxer = new Mp3Demuxer(stream.byteLength);
+  const packets = [...demuxer.push(stream), ...demuxer.flush()];
+  assert.equal(demuxer.format?.codec, 'mp3');
+  assert.equal(demuxer.format?.sampleRate, 44100);
+  assert.equal(demuxer.format?.trimStart, 576);
+  assert.equal(demuxer.format?.trimEnd, 1100);
+  assert.equal(demuxer.format?.totalFrames, 10 * 1152 - 576 - 1100);
+  // Xing metadata frame and ID3v1 tail must not be emitted as audio frames.
+  assert.equal(packets.length, 2);
+  assert.equal(packets[0].data.byteLength, 417);
+  assert.ok(demuxer.seekPlan(0.1) !== null);
+});
+
+test('FlacDemuxer captures STREAMINFO description and splits CRC-verified frames progressively', () => {
+  const flac = buildMinimalFlac([100, -200, 300], 192, 44100);
+  assert.equal(detectContainer(flac), 'flac');
+
+  const demuxer = new FlacDemuxer(flac.byteLength);
+  const packets = [];
+  for (let i = 0; i < flac.byteLength; i += 11) {
+    packets.push(...demuxer.push(flac.subarray(i, Math.min(flac.byteLength, i + 11))));
+  }
+  packets.push(...demuxer.flush());
+
+  assert.equal(demuxer.format?.codec, 'flac');
+  assert.equal(demuxer.format?.sampleRate, 44100);
+  assert.equal(demuxer.format?.channels, 1);
+  assert.equal(demuxer.format?.totalFrames, 192 * 3);
+  assert.equal(demuxer.format?.description?.byteLength, 42);
+  assert.equal(packets.length, 3);
+  assert.deepEqual(
+    packets.map((p) => p.sampleOffset),
+    [0, 192, 384],
+  );
+});
+
+test('Mp4Demuxer streams fast-start and tail-moov M4A files with edit-list gapless trim', () => {
+  const samples = [
+    Uint8Array.from([1, 2, 3, 4]),
+    Uint8Array.from([5, 6, 7, 8, 9]),
+    Uint8Array.from([10, 11, 12]),
+  ];
+  const fastStart = buildMinimalMp4(samples, false);
+  assert.equal(detectContainer(fastStart), 'mp4');
+
+  const demuxer = new Mp4Demuxer();
+  const packets = [];
+  for (let i = 0; i < fastStart.byteLength; i += 13) {
+    packets.push(...demuxer.push(fastStart.subarray(i, Math.min(fastStart.byteLength, i + 13))));
+  }
+  packets.push(...demuxer.flush());
+  assert.equal(demuxer.format?.webCodecsCodec, 'mp4a.40.2');
+  assert.equal(demuxer.format?.trimStart, 2112);
+  assert.equal(packets.length, 3);
+  assert.deepEqual(Array.from(packets[1].data), [5, 6, 7, 8, 9]);
+
+  // Tail-moov detection & Range supply:
+  const tailFile = buildMinimalMp4(samples, true);
+  const tailDemuxer = new Mp4Demuxer();
+  tailDemuxer.push(tailFile.subarray(0, 40));
+  assert.ok(tailDemuxer.pendingMoovOffset !== undefined && tailDemuxer.pendingMoovOffset > 0);
+  const supplied = tailDemuxer.supplyMoov(tailFile.subarray(tailDemuxer.pendingMoovOffset));
+  assert.equal(supplied.length, 3);
+  assert.deepEqual(Array.from(supplied[2].data), [10, 11, 12]);
+});
+
+test('StreamingResampler is bit-exact on matching rates and continuous across chunks when resampling', () => {
+  const exact = new StreamingResampler(44100, 44100, 1);
+  const input = [Float32Array.from([0.1, -0.2, 0.3, -0.4])];
+  assert.strictEqual(exact.process(input), input);
+
+  // Resample a 440 Hz sine wave from 44100 Hz to 48000 Hz in small chunks.
+  const srcRate = 44100;
+  const dstRate = 48000;
+  const srcLen = 4410; // 0.1s
+  const sine = new Float32Array(srcLen);
+  for (let i = 0; i < srcLen; i++) sine[i] = Math.sin((2 * Math.PI * 440 * i) / srcRate);
+
+  const resampler = new StreamingResampler(srcRate, dstRate, 1);
+  const chunks: Float32Array[] = [];
+  for (let i = 0; i < srcLen; i += 257) {
+    const out = resampler.process([sine.subarray(i, Math.min(srcLen, i + 257))]);
+    if (out[0].length > 0) chunks.push(out[0]);
+  }
+  const tail = resampler.flush();
+  if (tail && tail[0].length > 0) chunks.push(tail[0]);
+
+  const totalOut = chunks.reduce((s, c) => s + c.length, 0);
+  assert.ok(Math.abs(totalOut - 4800) <= 3, `Expected ~4800 output frames, got ${totalOut}`);
+
+  // Check continuity against ideal sine at the middle of the output.
+  const merged = new Float32Array(totalOut);
+  let p = 0;
+  for (const c of chunks) {
+    merged.set(c, p);
+    p += c.length;
+  }
+  for (let i = 10; i < totalOut - 10; i++) {
+    const expected = Math.sin((2 * Math.PI * 440 * i) / dstRate);
+    assert.ok(
+      Math.abs(merged[i] - expected) < 0.005,
+      `Sample ${i} drifted: ${merged[i]} vs ${expected}`,
+    );
+  }
+});

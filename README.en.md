@@ -92,9 +92,10 @@ new APlayer({
 
 Keep in mind:
 
-- The next track starts loading in the final 30 seconds, or immediately for shorter tracks. A transient network failure is retried once. Cross-origin sources must allow CORS, and the next track must finish decoding before the switch.
-- Silence in the files is preserved. With lossy formats, the seam also depends on encoder padding metadata and the browser's decoder.
-- If loading or decoding fails, or startup stalls for four seconds (up to twelve seconds while the download progresses), playback falls back to native streaming, where a gap is possible.
+- Gapless mode streams WAV, FLAC, MP3 and M4A/MP4 (AAC/FLAC/Opus) progressively, starting playback as soon as the first audio frames decode rather than waiting for the entire file. It supports HTTP `Range` seeking and watermarked backpressure buffering.
+- The next track starts pre-buffering its leading seconds in the final 30 seconds (or immediately for shorter tracks). A transient network failure is retried once. Cross-origin sources must allow CORS.
+- Silence in the files is preserved. Encoder priming/padding metadata in MP3 (Xing/LAME) and M4A (`elst`) is trimmed automatically for clean seams.
+- If a source is unsupported for streaming decode, lacks CORS headers, or stalls for four seconds before startup, playback falls back to native `<audio>` streaming and remembers native-only sources to avoid duplicate requests.
 
 ## Options
 
