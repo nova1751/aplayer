@@ -1027,3 +1027,167 @@ test('a range-capable track caches raw bytes to fill buffered progress and seeks
   const bufferedEnd = await page.evaluate(() => window.player.audio.buffered.end(0));
   expect(bufferedEnd).toBeGreaterThanOrEqual(9.9);
 });
+
+test('cached seek does not emit spurious waiting or flip mediaSession to paused, and public seek works before metadata', async ({
+  page,
+}) => {
+  const longTrack = wav(0, rate * 6);
+  await page.route('**/smooth-seek/track-0.wav', (route) =>
+    route.fulfill({
+      body: longTrack,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(longTrack.byteLength),
+      },
+    }),
+  );
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const states: string[] = [];
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        metadata: null,
+        _state: 'none',
+        get playbackState() {
+          return this._state;
+        },
+        set playbackState(v: string) {
+          this._state = v;
+          states.push(v);
+        },
+        setPositionState() {},
+        setActionHandler() {},
+      },
+    });
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      loop: 'none',
+      preload: 'none',
+      audio: [{ name: 'Smooth 6s', url: '/smooth-seek/track-0.wav' }],
+    });
+    // Public seek before metadata must not be clamped to 0.
+    player.seek(1.5);
+    Object.assign(window, { player, mediaStates: states });
+  });
+
+  const root = page.locator('#player');
+  await page.evaluate(() => {
+    const p = window.player;
+    const playing = new Promise<number>((resolve) => {
+      const off = p.on('playing', () => {
+        off();
+        resolve(p.audio.currentTime);
+      });
+    });
+    Object.assign(window, { startTimeAtPlaying: playing });
+  });
+  await root.locator('.aplayer-button').click();
+  const startTimeAtPlaying = await page.evaluate(
+    () => (window as unknown as { startTimeAtPlaying: Promise<number> }).startTimeAtPlaying,
+  );
+  expect(startTimeAtPlaying).toBeGreaterThanOrEqual(1.45);
+  expect(startTimeAtPlaying).toBeLessThan(2.5);
+  await page.waitForFunction(
+    () => window.player.audio.buffered.length > 0 && window.player.audio.buffered.end(0) >= 5.9,
+    undefined,
+    { timeout: 5000 },
+  );
+
+  const result = await page.evaluate(async () => {
+    const p = window.player;
+    const states = (window as unknown as { mediaStates: string[] }).mediaStates;
+    let waitingCount = 0;
+    p.on('waiting', () => {
+      waitingCount++;
+    });
+    states.length = 0;
+    p.seek(3.5);
+    await new Promise((r) => setTimeout(r, 250));
+    p.seek(1.0);
+    await new Promise((r) => setTimeout(r, 250));
+    // Reentrant direct write to player.audio.currentTime inside `seeking` must not recurse
+    // and its override must win in both audio clock and displayed time.
+    const offOverride = p.on('seeking', () => {
+      p.audio.currentTime = 4.0;
+    });
+    p.seek(2.0);
+    offOverride();
+    const overrideTime = p.audio.currentTime;
+    const overrideLabel = p.template.ptime.textContent;
+    return {
+      waitingCount,
+      states: [...states],
+      time: p.audio.currentTime,
+      overrideTime,
+      overrideLabel,
+      playbackState: navigator.mediaSession.playbackState,
+    };
+  });
+
+  expect(result.waitingCount).toBe(0);
+  expect(result.states).not.toContain('paused');
+  expect(result.playbackState).toBe('playing');
+  expect(result.overrideTime).toBeGreaterThanOrEqual(3.95);
+  expect(result.overrideTime).toBeLessThan(4.5);
+  expect(result.overrideLabel).toBe('00:04');
+});
+
+test('list.add preserves played shuffle prefix and progress drag ignores release after track switch', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      order: 'random',
+      preload: 'none',
+      audio: [
+        { name: 'A', url: '/native-fallback.wav?a' },
+        { name: 'B', url: '/native-fallback.wav?b' },
+        { name: 'C', url: '/native-fallback.wav?c' },
+      ],
+    });
+    player.randomOrder = [2, 0, 1];
+    player.list.switch(0);
+    player.list.add([
+      { name: 'D', url: '/native-fallback.wav?d' },
+      { name: 'E', url: '/native-fallback.wav?e' },
+    ]);
+    Object.assign(window, { player });
+  });
+
+  const order = await page.evaluate(() => window.player.randomOrder);
+  expect(order.slice(0, 2)).toEqual([2, 0]);
+  expect(order.slice(2).sort((a, b) => a - b)).toEqual([1, 3, 4]);
+
+  // Simulate pointer drag starting on track 0, switching track mid-drag, then releasing.
+  const sought = await page.evaluate(() => {
+    const p = window.player;
+    let seekCalled = 0;
+    const origSeek = p.seek.bind(p);
+    p.seek = (t: number) => {
+      seekCalled++;
+      return origSeek(t);
+    };
+    const bar = p.template.barWrap;
+    bar.dispatchEvent(
+      new PointerEvent('pointerdown', { pointerId: 1, button: 0, isPrimary: true, clientX: 10 }),
+    );
+    p.list.switch(1);
+    p.list.switch(0);
+    seekCalled = 0;
+    document.dispatchEvent(
+      new PointerEvent('pointerup', { pointerId: 1, button: 0, isPrimary: true, clientX: 50 }),
+    );
+    return seekCalled;
+  });
+  expect(sought).toBe(0);
+});

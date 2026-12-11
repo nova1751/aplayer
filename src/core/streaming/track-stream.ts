@@ -176,6 +176,8 @@ export class TrackStream {
   private trimEndWindow: Float32Array[][] = [];
   private trimEndWindowFrames = 0;
   private hasProducedAudio = false;
+  private exactDurationConfirmed = false;
+  private syncedDemuxerFormat: AudioFormat | null = null;
   private readyResolve!: () => void;
   private readyReject!: (error: unknown) => void;
   readonly ready: Promise<void>;
@@ -210,6 +212,10 @@ export class TrackStream {
 
   get isFinished(): boolean {
     return this.finished;
+  }
+
+  get hasPrebufferedAudio(): boolean {
+    return this.prebufferedFrames > 0;
   }
 
   get isFailed(): boolean {
@@ -405,6 +411,9 @@ export class TrackStream {
     this.cacheChunks = [];
     this.cacheStartOffset = 0;
     this.cacheEndOffset = 0;
+    if (!this.hasProducedAudio) {
+      this.readyReject(new DOMException('Aborted', 'AbortError'));
+    }
     this.wakeAll();
   }
 
@@ -885,9 +894,14 @@ export class TrackStream {
     this.decodeController = controller;
     try {
       const startOffset = seekTarget?.byteOffset ?? 0;
+      const decodeFromOrigin =
+        seekTarget === null ||
+        (seekTarget.targetSample === 0 &&
+          this.format !== null &&
+          seekTarget.byteOffset === this.format.dataOffset);
       if (seekTarget && this.contentLength !== undefined && startOffset >= this.contentLength) {
         // Seeking to or past exact EOF: finish cleanly without triggering HTTP 416.
-        await this.finishStream(gen);
+        await this.finishStream(gen, decodeFromOrigin);
         return;
       }
       if (seekTarget && this.format && this.format.codec !== 'pcm') {
@@ -910,7 +924,7 @@ export class TrackStream {
             if (!this.demuxer && sniffBuf.byteLength > 0) {
               throw new UnsupportedStreamError('Truncated audio header');
             }
-            await this.finishStream(gen);
+            await this.finishStream(gen, decodeFromOrigin);
             return;
           }
           await this.waitForData(gen, readPos);
@@ -1023,33 +1037,78 @@ export class TrackStream {
       packets = this.demuxer.supplyMoov(moovBytes);
     }
 
-    if (!this.format && this.demuxer.format) {
-      let fmt = this.demuxer.format;
-      if (this.container === 'mp3') {
-        // LAME's header excludes the decoder's own synthesis delay; trim it where the
-        // browser's decoder still emits it, so the track starts and ends on its own samples.
-        this.decoderDelay = await mp3DecoderDelay();
-        if (this.aborted || gen !== this.streamGen) return;
-        fmt = {
-          ...fmt,
-          trimStart: fmt.trimStart + this.decoderDelay,
-          trimEnd: Math.max(0, fmt.trimEnd - this.decoderDelay),
-        };
-      }
-      this.format = fmt;
-      this.trimStartRemaining = fmt.trimStart;
-      this.resampler = new StreamingResampler(fmt.sampleRate, this.targetSampleRate, fmt.channels);
-      if (fmt.codec !== 'pcm') {
-        await this.configureDecoder(fmt, gen);
-      }
-      if (this.aborted || gen !== this.streamGen) return;
-      this.callbacks.onFormat(fmt);
-      if (this.aborted || gen !== this.streamGen) return;
-    }
+    await this.initFormatIfNeeded(gen);
+    if (this.aborted || gen !== this.streamGen) return;
+    this.syncDemuxerFormat();
+    if (this.aborted || gen !== this.streamGen) return;
 
     if (packets.length > 0) {
       await this.decodePackets(packets, gen);
     }
+  }
+
+  private syncDemuxerFormat(): void {
+    const nextDemuxerFormat = this.demuxer?.format;
+    if (!this.format || !nextDemuxerFormat) return;
+    const prevDemuxerFormat = this.syncedDemuxerFormat;
+    if (prevDemuxerFormat && nextDemuxerFormat === prevDemuxerFormat) return;
+    this.syncedDemuxerFormat = nextDemuxerFormat;
+    if (!prevDemuxerFormat) {
+      const nextByteRate = nextDemuxerFormat.byteRate ?? this.format.byteRate;
+      const nextDuration = !this.exactDurationConfirmed
+        ? (nextDemuxerFormat.duration ?? this.format.duration)
+        : this.format.duration;
+      if (nextByteRate !== this.format.byteRate || nextDuration !== this.format.duration) {
+        this.format = {
+          ...this.format,
+          byteRate: nextByteRate,
+          duration: nextDuration,
+        };
+      }
+      this.callbacks.onFormat(this.format);
+      return;
+    }
+    const nextByteRate =
+      nextDemuxerFormat.byteRate !== prevDemuxerFormat.byteRate
+        ? nextDemuxerFormat.byteRate
+        : this.format.byteRate;
+    const nextDuration =
+      !this.exactDurationConfirmed && nextDemuxerFormat.duration !== prevDemuxerFormat.duration
+        ? nextDemuxerFormat.duration
+        : this.format.duration;
+    if (nextByteRate === this.format.byteRate && nextDuration === this.format.duration) return;
+    this.format = {
+      ...this.format,
+      byteRate: nextByteRate,
+      duration: nextDuration,
+    };
+    this.callbacks.onFormat(this.format);
+  }
+
+  private async initFormatIfNeeded(gen: number): Promise<void> {
+    if (this.format || !this.demuxer?.format) return;
+    const demuxerFormat = this.demuxer.format;
+    let fmt = demuxerFormat;
+    if (this.container === 'mp3') {
+      // LAME's header excludes the decoder's own synthesis delay; trim it where the
+      // browser's decoder still emits it, so the track starts and ends on its own samples.
+      this.decoderDelay = await mp3DecoderDelay();
+      if (this.aborted || gen !== this.streamGen) return;
+      fmt = {
+        ...fmt,
+        trimStart: fmt.trimStart + this.decoderDelay,
+        trimEnd: Math.max(0, fmt.trimEnd - this.decoderDelay),
+      };
+    }
+    this.format = fmt;
+    this.trimStartRemaining = fmt.trimStart;
+    this.resampler = new StreamingResampler(fmt.sampleRate, this.targetSampleRate, fmt.channels);
+    if (fmt.codec !== 'pcm') {
+      await this.configureDecoder(fmt, gen);
+    }
+    if (this.aborted || gen !== this.streamGen) return;
+    this.syncedDemuxerFormat = demuxerFormat;
+    this.callbacks.onFormat(fmt);
   }
 
   private async configureDecoder(fmt: AudioFormat, gen: number): Promise<void> {
@@ -1205,10 +1264,14 @@ export class TrackStream {
     this.callbacks.onProgress(this.bufferedSeconds);
   }
 
-  private async finishStream(gen: number): Promise<void> {
+  private async finishStream(gen: number, decodeFromOrigin: boolean): Promise<void> {
     if (this.aborted || this.failed || gen !== this.streamGen) return;
     if (this.demuxer) {
       const tailPackets = this.demuxer.flush();
+      await this.initFormatIfNeeded(gen);
+      if (this.aborted || this.failed || gen !== this.streamGen) return;
+      this.syncDemuxerFormat();
+      if (this.aborted || this.failed || gen !== this.streamGen) return;
       if (tailPackets.length > 0) {
         await this.decodePackets(tailPackets, gen);
       }
@@ -1248,15 +1311,21 @@ export class TrackStream {
       this.readyResolve();
     }
 
-    // Refine exact duration now that total decoded frames are known.
-    const exactDuration = this.decodedSourceFrames / this.format.sampleRate;
-    if (exactDuration > 0 && exactDuration !== this.format.duration) {
-      this.format = {
-        ...this.format,
-        totalFrames: this.decodedSourceFrames,
-        duration: exactDuration,
-      };
-      this.callbacks.onFormat(this.format);
+    // Refine exact duration only after a continuous decode from the beginning of the track;
+    // approximate seeks seed `decodedSourceFrames` from an estimate and must not overwrite duration.
+    if (decodeFromOrigin) {
+      const exactDuration = this.decodedSourceFrames / this.format.sampleRate;
+      if (exactDuration > 0) {
+        this.exactDurationConfirmed = true;
+        if (exactDuration !== this.format.duration) {
+          this.format = {
+            ...this.format,
+            totalFrames: this.decodedSourceFrames,
+            duration: exactDuration,
+          };
+          this.callbacks.onFormat(this.format);
+        }
+      }
     }
     if (this.aborted || this.failed || gen !== this.streamGen) return;
 

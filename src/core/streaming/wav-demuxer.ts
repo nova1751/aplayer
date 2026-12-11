@@ -33,6 +33,7 @@ export class WavDemuxer implements StreamDemuxer {
     isFloat: boolean;
   } | null = null;
   private riffHeaderParsed = false;
+  private riffSize = 0;
   private skipBytes = 0;
 
   private readonly contentLength?: number;
@@ -124,6 +125,8 @@ export class WavDemuxer implements StreamDemuxer {
       if (fourcc(this.buf, 0) !== 'RIFF' || fourcc(this.buf, 8) !== 'WAVE') {
         throw new Error('Invalid WAV header');
       }
+      const riffView = new DataView(this.buf.buffer, this.buf.byteOffset, 12);
+      this.riffSize = riffView.getUint32(4, true);
       this.riffHeaderParsed = true;
       this.consume(12);
     }
@@ -185,8 +188,11 @@ export class WavDemuxer implements StreamDemuxer {
         if (!this.fmtParsed) throw new Error('WAV data chunk preceded fmt chunk');
         this.consume(8);
         const dataOffset = this.fileCursor;
+        const streamingPlaceholder =
+          size === 0xffffffff ||
+          (size === 0 && (this.riffSize === 0 || this.riffSize === 0xffffffff));
         let dataSize: number | undefined;
-        if (size > 0 && size !== 0xffffffff) {
+        if (!streamingPlaceholder) {
           dataSize = size;
         } else if (this.contentLength && this.contentLength > dataOffset) {
           dataSize = this.contentLength - dataOffset;

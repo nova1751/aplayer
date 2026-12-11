@@ -60,10 +60,20 @@ interface SeekPoint {
   frameSamples: number;
 }
 
-function readUtf8Uint(buf: Uint8Array, pos: number): { value: number; length: number } | null {
-  if (pos >= buf.byteLength) return null;
+type Utf8Result =
+  | { status: 'ok'; value: number; length: number }
+  | { status: 'incomplete' }
+  | { status: 'invalid' };
+
+type HeaderResult =
+  | { status: 'ok'; header: FlacFrameHeader }
+  | { status: 'incomplete' }
+  | { status: 'invalid' };
+
+function readUtf8Uint(buf: Uint8Array, pos: number): Utf8Result {
+  if (pos >= buf.byteLength) return { status: 'incomplete' };
   const b0 = buf[pos];
-  if ((b0 & 0x80) === 0) return { value: b0, length: 1 };
+  if ((b0 & 0x80) === 0) return { status: 'ok', value: b0, length: 1 };
   let extra = 0;
   let value = 0;
   if ((b0 & 0xe0) === 0xc0) {
@@ -85,15 +95,15 @@ function readUtf8Uint(buf: Uint8Array, pos: number): { value: number; length: nu
     extra = 6;
     value = 0;
   } else {
-    return null;
+    return { status: 'invalid' };
   }
-  if (pos + 1 + extra > buf.byteLength) return null;
+  if (pos + 1 + extra > buf.byteLength) return { status: 'incomplete' };
   for (let i = 1; i <= extra; i++) {
     const c = buf[pos + i];
-    if ((c & 0xc0) !== 0x80) return null;
+    if ((c & 0xc0) !== 0x80) return { status: 'invalid' };
     value = value * 64 + (c & 0x3f);
   }
-  return { value, length: 1 + extra };
+  return { status: 'ok', value, length: 1 + extra };
 }
 
 function parseFlacFrameHeader(
@@ -101,9 +111,10 @@ function parseFlacFrameHeader(
   pos: number,
   streamInfoRate: number,
   streamInfoChannels: number,
-): FlacFrameHeader | null {
-  if (pos + 6 > buf.byteLength) return null;
-  if (buf[pos] !== 0xff || (buf[pos + 1] & 0xfe) !== 0xf8) return null;
+): HeaderResult {
+  if (pos + 2 > buf.byteLength) return { status: 'incomplete' };
+  if (buf[pos] !== 0xff || (buf[pos + 1] & 0xfe) !== 0xf8) return { status: 'invalid' };
+  if (pos + 6 > buf.byteLength) return { status: 'incomplete' };
   const variableBlockSize = (buf[pos + 1] & 1) === 1;
   const bsCode = (buf[pos + 2] >> 4) & 0x0f;
   const srCode = buf[pos + 2] & 0x0f;
@@ -112,13 +123,13 @@ function parseFlacFrameHeader(
   const reserved = buf[pos + 3] & 1;
 
   if (bsCode === 0 || srCode === 15 || chAssign > 10 || ssCode === 3 || ssCode === 7 || reserved) {
-    return null;
+    return { status: 'invalid' };
   }
   const channels = chAssign < 8 ? chAssign + 1 : 2;
-  if (channels !== streamInfoChannels) return null;
+  if (channels !== streamInfoChannels) return { status: 'invalid' };
 
   const coded = readUtf8Uint(buf, pos + 4);
-  if (!coded) return null;
+  if (coded.status !== 'ok') return coded;
   let cursor = pos + 4 + coded.length;
 
   let blockSize: number;
@@ -127,10 +138,10 @@ function parseFlacFrameHeader(
   } else if (bsCode >= 2 && bsCode <= 5) {
     blockSize = 576 << (bsCode - 2);
   } else if (bsCode === 6) {
-    if (cursor + 1 > buf.byteLength) return null;
+    if (cursor + 1 > buf.byteLength) return { status: 'incomplete' };
     blockSize = buf[cursor++] + 1;
   } else if (bsCode === 7) {
-    if (cursor + 2 > buf.byteLength) return null;
+    if (cursor + 2 > buf.byteLength) return { status: 'incomplete' };
     blockSize = ((buf[cursor] << 8) | buf[cursor + 1]) + 1;
     cursor += 2;
   } else {
@@ -143,31 +154,34 @@ function parseFlacFrameHeader(
   } else if (srCode < 12) {
     sampleRate = STANDARD_SAMPLE_RATES[srCode];
   } else if (srCode === 12) {
-    if (cursor + 1 > buf.byteLength) return null;
+    if (cursor + 1 > buf.byteLength) return { status: 'incomplete' };
     sampleRate = buf[cursor++] * 1000;
   } else if (srCode === 13) {
-    if (cursor + 2 > buf.byteLength) return null;
+    if (cursor + 2 > buf.byteLength) return { status: 'incomplete' };
     sampleRate = (buf[cursor] << 8) | buf[cursor + 1];
     cursor += 2;
   } else {
-    if (cursor + 2 > buf.byteLength) return null;
+    if (cursor + 2 > buf.byteLength) return { status: 'incomplete' };
     sampleRate = ((buf[cursor] << 8) | buf[cursor + 1]) * 10;
     cursor += 2;
   }
-  if (sampleRate !== streamInfoRate) return null;
+  if (sampleRate !== streamInfoRate) return { status: 'invalid' };
 
-  if (cursor + 1 > buf.byteLength) return null;
+  if (cursor + 1 > buf.byteLength) return { status: 'incomplete' };
   const expectedCrc = flacCrc8(buf, pos, cursor);
-  if (buf[cursor] !== expectedCrc) return null;
+  if (buf[cursor] !== expectedCrc) return { status: 'invalid' };
   cursor++;
 
   return {
-    pos,
-    headerEnd: cursor,
-    variableBlockSize,
-    blockSize,
-    sampleRate,
-    number: coded.value,
+    status: 'ok',
+    header: {
+      pos,
+      headerEnd: cursor,
+      variableBlockSize,
+      blockSize,
+      sampleRate,
+      number: coded.value,
+    },
   };
 }
 
@@ -264,6 +278,7 @@ export class FlacDemuxer implements StreamDemuxer {
     let sampleRate = 0;
     let channels = 0;
     let totalFrames = 0;
+    let streamInfoBody: Uint8Array | null = null;
     this.seekTable = [];
 
     while (true) {
@@ -278,6 +293,7 @@ export class FlacDemuxer implements StreamDemuxer {
       if (bodyEnd > this.buf.byteLength) return false;
 
       if (blockType === 0 && blockLen >= 34) {
+        streamInfoBody = this.buf.slice(bodyStart, bodyStart + 34);
         const view = new DataView(this.buf.buffer, this.buf.byteOffset + bodyStart, blockLen);
         this.minBlockSize = view.getUint16(0, false);
         this.maxBlockSize = view.getUint16(2, false);
@@ -308,11 +324,14 @@ export class FlacDemuxer implements StreamDemuxer {
       if (isLast) break;
     }
 
-    if (sampleRate < 8000 || channels < 1 || channels > 8) {
+    if (!streamInfoBody || sampleRate < 8000 || channels < 1 || channels > 8) {
       throw new Error('Missing or invalid FLAC STREAMINFO');
     }
 
-    const description = this.buf.slice(0, cursor);
+    // Build a minimal 42-byte fLaC + STREAMINFO description so large PICTURE blocks are omitted.
+    const description = new Uint8Array(42);
+    description.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 34], 0);
+    description.set(streamInfoBody, 8);
     const dataSize =
       this.contentLength && this.contentLength > cursor ? this.contentLength - cursor : undefined;
     const duration = totalFrames > 0 ? totalFrames / sampleRate : undefined;
@@ -341,9 +360,16 @@ export class FlacDemuxer implements StreamDemuxer {
     if (!fmt) return [];
     const packets: DemuxedPacket[] = [];
 
-    while (this.buf.byteLength >= 8) {
-      const f0 = parseFlacFrameHeader(this.buf, 0, fmt.sampleRate, fmt.channels);
-      if (!f0) {
+    while (this.buf.byteLength >= 2) {
+      const f0Res = parseFlacFrameHeader(this.buf, 0, fmt.sampleRate, fmt.channels);
+      if (f0Res.status === 'incomplete') {
+        if (eof) {
+          this.buf = new Uint8Array(0);
+          this.scanFrom = 0;
+        }
+        break;
+      }
+      if (f0Res.status === 'invalid') {
         // Re-sync after a Range seek into mid-frame bytes.
         let next = 1;
         while (
@@ -356,25 +382,35 @@ export class FlacDemuxer implements StreamDemuxer {
         this.scanFrom = 0;
         continue;
       }
+      const f0 = f0Res.header;
 
       // Search for the next verified frame boundary whose CRC-16 matches the preceding frame.
       let search = Math.max(f0.headerEnd + 2, this.scanFrom);
       let splitPos = -1;
+      let incompleteAt = -1;
       const fixedBlock = !f0.variableBlockSize && this.minBlockSize === this.maxBlockSize;
       const expectedNextNumber = f0.variableBlockSize ? f0.number + f0.blockSize : f0.number + 1;
 
-      while (search + 6 <= this.buf.byteLength) {
+      while (search + 2 <= this.buf.byteLength) {
         if (this.buf[search] === 0xff && (this.buf[search + 1] & 0xfe) === 0xf8) {
-          const f1 = parseFlacFrameHeader(this.buf, search, fmt.sampleRate, fmt.channels);
-          if (f1 && f1.variableBlockSize === f0.variableBlockSize) {
-            const monotonic =
-              f1.number === expectedNextNumber ||
-              (!fixedBlock && !f0.variableBlockSize && f1.number === f0.number + 1);
-            if (monotonic && search >= f0.headerEnd + 2) {
-              const storedCrc16 = (this.buf[search - 2] << 8) | this.buf[search - 1];
-              if (flacCrc16(this.buf, 0, search - 2) === storedCrc16) {
-                splitPos = search;
-                break;
+          const f1Res = parseFlacFrameHeader(this.buf, search, fmt.sampleRate, fmt.channels);
+          if (f1Res.status === 'incomplete') {
+            if (!eof) {
+              incompleteAt = search;
+              break;
+            }
+          } else if (f1Res.status === 'ok') {
+            const f1 = f1Res.header;
+            if (f1.variableBlockSize === f0.variableBlockSize) {
+              const monotonic =
+                f1.number === expectedNextNumber ||
+                (!fixedBlock && !f0.variableBlockSize && f1.number === f0.number + 1);
+              if (monotonic && search >= f0.headerEnd + 2) {
+                const storedCrc16 = (this.buf[search - 2] << 8) | this.buf[search - 1];
+                if (flacCrc16(this.buf, 0, search - 2) === storedCrc16) {
+                  splitPos = search;
+                  break;
+                }
               }
             }
           }
@@ -427,8 +463,11 @@ export class FlacDemuxer implements StreamDemuxer {
         break;
       }
 
-      // Resume scanning near the tail when the next chunk arrives.
-      this.scanFrom = Math.max(f0.headerEnd + 2, this.buf.byteLength - 16);
+      // Resume scanning at any incomplete sync candidate, or near the tail when the next chunk arrives.
+      this.scanFrom =
+        incompleteAt >= 0
+          ? Math.max(f0.headerEnd + 2, incompleteAt)
+          : Math.max(f0.headerEnd + 2, this.buf.byteLength - 1);
       break;
     }
 

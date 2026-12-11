@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { detectContainer } from '../../src/core/streaming/sniff.ts';
 import { FlacDemuxer, flacCrc8, flacCrc16 } from '../../src/core/streaming/flac-demuxer.ts';
 import { Mp3Demuxer } from '../../src/core/streaming/mp3-demuxer.ts';
 import { Mp4Demuxer } from '../../src/core/streaming/mp4-demuxer.ts';
 import { StreamingResampler } from '../../src/core/streaming/resampler.ts';
 import { decodePcmPacket, WavDemuxer } from '../../src/core/streaming/wav-demuxer.ts';
+import { STREAM_WORKLET_CODE } from '../../src/core/streaming/worklet-code.ts';
 
 function buildWav(samples: number[], sampleRate = 44100, extraChunk = false): Uint8Array {
   const junk = extraChunk ? 12 : 0; // 'JUNK' + size(4) + 4 bytes
@@ -529,4 +531,206 @@ test('StreamingResampler is bit-exact on matching rates and continuous across ch
       `Sample ${i} drifted: ${merged[i]} vs ${expected}`,
     );
   }
+});
+
+test('WavDemuxer honors explicit zero-length data chunk without decoding trailing JUNK', () => {
+  const wav = new Uint8Array(56);
+  const view = new DataView(wav.buffer);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) wav[off + i] = s.charCodeAt(i);
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 48, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 44100, true);
+  view.setUint32(28, 88200, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, 0, true);
+  writeStr(44, 'JUNK');
+  view.setUint32(48, 4, true);
+
+  const demuxer = new WavDemuxer(wav.byteLength);
+  const packets = [...demuxer.push(wav), ...demuxer.flush()];
+  assert.equal(packets.length, 0);
+  assert.equal(demuxer.format?.totalFrames, 0);
+});
+
+test('FlacDemuxer preserves split frame headers and emits a minimal 42-byte STREAMINFO description', () => {
+  const raw = buildMinimalFlac([1000, 2000], 192, 44100);
+  // Insert a 128-byte PICTURE metadata block (type 6) after STREAMINFO.
+  const streamInfo = raw.slice(0, 42);
+  streamInfo[4] = 0x00; // clear isLast on STREAMINFO
+  const pictureBlock = new Uint8Array(4 + 128);
+  pictureBlock[0] = 0x86; // isLast=1, type=6 (PICTURE)
+  pictureBlock[3] = 128;
+  const audioFrames = raw.slice(42);
+
+  const flac = new Uint8Array(
+    streamInfo.byteLength + pictureBlock.byteLength + audioFrames.byteLength,
+  );
+  flac.set(streamInfo, 0);
+  flac.set(pictureBlock, streamInfo.byteLength);
+  flac.set(audioFrames, streamInfo.byteLength + pictureBlock.byteLength);
+
+  const headerLen = streamInfo.byteLength + pictureBlock.byteLength;
+  const demuxer = new FlacDemuxer(flac.byteLength);
+  // Split right inside the first audio frame's header.
+  const packets = [
+    ...demuxer.push(flac.subarray(0, headerLen + 3)),
+    ...demuxer.push(flac.subarray(headerLen + 3, headerLen + 5)),
+    ...demuxer.push(flac.subarray(headerLen + 5)),
+    ...demuxer.flush(),
+  ];
+  assert.deepEqual(
+    packets.map((p) => p.sampleOffset),
+    [0, 192],
+  );
+  assert.equal(demuxer.format?.description?.byteLength, 42);
+  assert.equal(demuxer.format?.description?.[4], 0x80);
+});
+
+test('Mp3Demuxer handles single-frame MP3 with ID3v1 and drops CBR assumption on untagged VBR', () => {
+  const frame = buildMp3Frame();
+  const id3v1 = new Uint8Array(128);
+  id3v1.set([0x54, 0x41, 0x47], 0); // 'TAG'
+  const single = new Uint8Array(frame.byteLength + id3v1.byteLength);
+  single.set(frame, 0);
+  single.set(id3v1, frame.byteLength);
+
+  const d1 = new Mp3Demuxer(single.byteLength);
+  const p1 = [...d1.push(single), ...d1.flush()];
+  assert.equal(p1.length, 1);
+  assert.equal(d1.format?.codec, 'mp3');
+  const plan0 = d1.seekPlan(0, single.byteLength);
+  assert.ok(plan0);
+  d1.resetForSeek(plan0);
+  assert.equal(d1.push(single.subarray(plan0.byteOffset)).length, 1);
+
+  // Untagged VBR: frame 0 is 128 kbps (417 B), frame 1+ are 192 kbps (626 B).
+  const frame192 = new Uint8Array(626);
+  frame192.set([0xff, 0xfb, 0xb0, 0xc0]); // 192 kbps, 44100 Hz, mono
+  const vbr = new Uint8Array(frame.byteLength + frame192.byteLength * 3);
+  vbr.set(frame, 0);
+  for (let i = 0; i < 3; i++) vbr.set(frame192, frame.byteLength + i * frame192.byteLength);
+
+  const d2 = new Mp3Demuxer(vbr.byteLength);
+  const p2 = [...d2.push(vbr), ...d2.flush()];
+  assert.equal(p2.length, 4);
+  // Observed byteRate should reflect the higher bitrate frames instead of staying at 16000 B/s.
+  const initialRate = d2.format?.byteRate ?? 0;
+  assert.ok(initialRate > 18000);
+  const initialPlan = d2.seekPlan(0.06, vbr.byteLength);
+  assert.ok(initialPlan);
+  // Repeated non-zero seeks must not double-count re-read frames or drift the byteRate estimate.
+  for (let pass = 0; pass < 3; pass++) {
+    const plan = d2.seekPlan(0.06, vbr.byteLength);
+    assert.ok(plan);
+    d2.resetForSeek(plan);
+    d2.push(vbr.subarray(plan.byteOffset));
+    d2.flush();
+    assert.equal(d2.format?.byteRate, initialRate);
+    assert.equal(d2.seekPlan(0.06, vbr.byteLength)?.byteOffset, initialPlan.byteOffset);
+  }
+});
+
+test('Mp4Demuxer rejects malformed sample tables and discards bytes after the last sample', () => {
+  const samples = [Uint8Array.from([1, 2]), Uint8Array.from([3, 4])];
+  const valid = buildMinimalMp4(samples, false);
+  // Corrupt stsz sample_count to an out-of-bounds value.
+  const malformed = valid.slice();
+  const stszIdx = malformed.findIndex(
+    (_, i) =>
+      malformed[i] === 0x73 &&
+      malformed[i + 1] === 0x74 &&
+      malformed[i + 2] === 0x73 &&
+      malformed[i + 3] === 0x7a,
+  );
+  assert.ok(stszIdx >= 0);
+  new DataView(malformed.buffer).setUint32(stszIdx + 12, 999999, false);
+  const badDemuxer = new Mp4Demuxer();
+  assert.throws(() => badDemuxer.push(malformed));
+
+  // Trailing bytes after the last sample should not stay buffered.
+  const withTrailer = new Uint8Array(valid.byteLength + 4096);
+  withTrailer.set(valid, 0);
+  const okDemuxer = new Mp4Demuxer();
+  const packets = okDemuxer.push(withTrailer);
+  assert.equal(packets.length, 2);
+  assert.equal(okDemuxer.flush().length, 0);
+});
+
+test('StreamingResampler output length is chunk-independent and flush is one-shot', () => {
+  const srcLen = 147;
+  const input = Float32Array.from({ length: srcLen }, (_, i) => Math.sin(i * 0.1));
+
+  const bulk = new StreamingResampler(44100, 48000, 1);
+  const bulkOut = bulk.process([input])[0];
+  const bulkTail = bulk.flush()?.[0] ?? new Float32Array(0);
+  assert.equal(bulk.flush(), null);
+  const bulkTotal = bulkOut.length + bulkTail.length;
+
+  const single = new StreamingResampler(44100, 48000, 1);
+  let singleTotal = 0;
+  for (let i = 0; i < srcLen; i++) {
+    singleTotal += single.process([input.subarray(i, i + 1)])[0].length;
+  }
+  singleTotal += single.flush()?.[0]?.length ?? 0;
+  assert.equal(single.flush(), null);
+  assert.equal(singleTotal, bulkTotal);
+});
+
+test('AudioWorklet attributes recovery to the stalled track even when it ends in the same quantum', () => {
+  type WorkletProc = {
+    onMessage(msg: Record<string, unknown>): void;
+    process(inputs: unknown[], outputs: Float32Array[][]): boolean;
+  };
+  let Ctor!: new () => WorkletProc;
+  const messages: Record<string, unknown>[] = [];
+  vm.runInNewContext(STREAM_WORKLET_CODE, {
+    sampleRate: 48000,
+    currentTime: 1,
+    AudioWorkletProcessor: class {
+      port = { postMessage: (m: Record<string, unknown>) => messages.push(m) };
+    },
+    registerProcessor: (_name: string, def: new () => WorkletProc) => {
+      Ctor = def;
+    },
+  });
+  const proc = new Ctor();
+  const out = [[new Float32Array(128), new Float32Array(128)]];
+  proc.onMessage({ type: 'reset', minTrackId: 1, bufferFrames: 64 });
+  proc.onMessage({ type: 'play' });
+  // First quantum is empty -> underrun on track 1.
+  proc.process([], out);
+  assert.equal(messages.at(-1)?.type, 'underrun');
+  assert.equal(messages.at(-1)?.trackId, 1);
+
+  // Track 1 gets a short tail and ends, while track 2 is queued right behind it.
+  proc.onMessage({
+    type: 'push',
+    trackId: 1,
+    channels: [new Float32Array(64).fill(0.5), new Float32Array(64).fill(0.5)],
+    frames: 64,
+  });
+  proc.onMessage({ type: 'endTrack', trackId: 1 });
+  proc.onMessage({
+    type: 'push',
+    trackId: 2,
+    channels: [new Float32Array(128).fill(0.25), new Float32Array(128).fill(0.25)],
+    frames: 128,
+  });
+  messages.length = 0;
+  proc.process([], out);
+
+  const resumed = messages.find((m) => m.type === 'resumed');
+  const ended = messages.find((m) => m.type === 'trackEnded');
+  assert.equal(resumed?.trackId, 1);
+  assert.equal(ended?.trackId, 1);
+  assert.equal(ended?.nextTrackId, 2);
 });

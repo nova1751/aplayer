@@ -3,7 +3,7 @@ import utils from './utils';
 import Icons from './icons';
 
 interface DragHandlers {
-  start?: () => void;
+  start?: (cancel: () => void) => void;
   move: (event: PointerEvent) => void;
   /** Also runs when the browser takes over the gesture; only a release commits the value. */
   end: (event: PointerEvent, released: boolean) => void;
@@ -118,7 +118,13 @@ class Controller {
         active = undefined;
         end(event, event.type === 'pointerup');
       };
-      start?.();
+      const cancel = () => {
+        if (active !== drag) return;
+        drag.abort();
+        active = undefined;
+        end(down, false);
+      };
+      start?.(cancel);
       document.addEventListener(
         'pointermove',
         (event) => {
@@ -178,12 +184,19 @@ class Controller {
       player.template.ptime.textContent = utils.secondToTime(time);
       player.template.updateSeekPosition(time, player.duration);
     };
+    let unbindSwitch: (() => void)[] = [];
+    const clearDragWatchers = () => {
+      for (const off of unbindSwitch) off();
+      unbindSwitch = [];
+    };
     this.bindDrag(bar, {
-      start: () => {
+      start: (cancel) => {
         this.player.disableTimeupdate = true;
+        unbindSwitch = [this.player.on('listswitch', cancel), this.player.on('listclear', cancel)];
       },
       move: (event) => preview(fraction(event) * this.player.duration),
       end: (event, released) => {
+        clearDragWatchers();
         this.player.disableTimeupdate = false;
         if (released) this.player.seek(fraction(event) * this.player.duration);
         else preview(this.player.audio.currentTime);

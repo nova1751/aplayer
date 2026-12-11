@@ -25,6 +25,12 @@ type StreamTrack = {
   endedInWorklet: boolean;
   preloadAttempts: number;
   underrun: boolean;
+  /** True while public `waiting` is active (MediaSession paused / loading indicator shown). */
+  waitingPublic: boolean;
+  /** True when the track must wait for the worklet to render frames before emitting `playing`. */
+  awaitingAudio: boolean;
+  /** True when the pending paused seek landed in local cache and qualifies for the waiting grace period. */
+  cachedSeek: boolean;
   /** The stream failed for good after audio reached the worklet; finish natively once it drains. */
   streamFailed: boolean;
   /** Position requested before the stream knew its format; applied when playback starts. */
@@ -63,6 +69,8 @@ const UNLOCK_TIMEOUT = 1000;
 const RESUME_TIMEOUT = 3000;
 const PRELOAD_SECONDS = 30;
 const RETRY_DELAY = 500;
+/** Grace window before a cached seek exposes public `waiting` (avoids MediaSession pause flicker). */
+const CACHED_SEEK_WAIT_GRACE_MS = 180;
 
 /**
  * APlayer's streaming gapless media clock for albums.
@@ -89,11 +97,16 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private output?: HTMLAudioElement;
   private playing = false;
   private playRevision = 0;
+  private seekRevision = 0;
+  private inSeeking = false;
+  private pendingSeeking?: { track: StreamTrack; time: number };
   private advancing = false;
   private advancingNextId?: number;
   private nextTrackId = 1;
   private tick?: number;
   private preloadTimer?: number;
+  private waitingGraceTimer?: number;
+  private waitingDeferredTrackId?: number;
   private level = 1;
   /** The running context was suspended or interrupted under us while playing. */
   private contextStalled = false;
@@ -127,18 +140,26 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       endedInWorklet: false,
       preloadAttempts: 0,
       underrun: false,
+      waitingPublic: false,
+      awaitingAudio: false,
+      cachedSeek: false,
       streamFailed: false,
     };
   }
 
-  private resetWorklet(track?: StreamTrack, bufferFrames?: number) {
+  private clearWaitingGrace() {
+    clearTimeout(this.waitingGraceTimer);
+    this.waitingGraceTimer = undefined;
+    this.waitingDeferredTrackId = undefined;
+  }
+
+  private resetWorklet(track?: StreamTrack, bufferFrames?: number, notifyStart = false) {
     const minTrackId = this.nextTrackId++;
     if (track) track.workletId = minTrackId;
-    this.postWorklet(
-      bufferFrames !== undefined
-        ? { type: 'reset', minTrackId, bufferFrames }
-        : { type: 'reset', minTrackId },
-    );
+    const msg: Record<string, unknown> = { type: 'reset', minTrackId };
+    if (bufferFrames !== undefined) msg.bufferFrames = bufferFrames;
+    if (notifyStart) msg.notifyStart = true;
+    this.postWorklet(msg);
   }
 
   private releaseTrack(t?: StreamTrack) {
@@ -192,6 +213,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     }
 
     this.stopTick();
+    this.clearWaitingGrace();
     this.clearContextStall();
     this.releaseNative();
     this.emit('emptied');
@@ -260,17 +282,52 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     return t.duration > 0 ? Math.min(t.duration, raw) : raw;
   }
 
+  get seekGeneration() {
+    return this.seekRevision;
+  }
+
   set currentTime(time: number) {
+    if (this.inSeeking) {
+      if (this.current && Number.isFinite(time)) {
+        ++this.seekRevision;
+        this.pendingSeeking = { track: this.current, time };
+      }
+      return;
+    }
     if (this.native) {
       this.native.currentTime = time;
       return;
     }
-    const t = this.current;
-    if (!t || !Number.isFinite(time)) return;
-    this.emit('seeking');
+    const initial = this.current;
+    if (!initial || !Number.isFinite(time)) return;
+    let t: StreamTrack = initial;
+    const seekRev = ++this.seekRevision;
+    this.inSeeking = true;
+    this.pendingSeeking = undefined;
+    let reentrant: { track: StreamTrack; time: number } | undefined;
+    try {
+      this.emit('seeking');
+      reentrant = this.pendingSeeking as { track: StreamTrack; time: number } | undefined;
+    } finally {
+      this.inSeeking = false;
+      this.pendingSeeking = undefined;
+    }
+    const nativeAfter = this.native as HTMLAudioElement | undefined;
+    if (reentrant) {
+      if (this.current !== reentrant.track) return;
+      if (nativeAfter) {
+        nativeAfter.currentTime = reentrant.time;
+        return;
+      }
+      t = reentrant.track;
+      time = reentrant.time;
+    } else if (nativeAfter || this.current !== t || this.seekRevision !== seekRev) {
+      return;
+    }
 
     const clamped = Math.max(0, t.duration > 0 ? Math.min(time, t.duration) : time);
     clearTimeout(this.preloadTimer);
+    this.clearWaitingGrace();
 
     // Plan the seek first: when the stream cannot seek, keep playing undisturbed.
     const landed = t.stream?.audioFormat ? t.stream.seek(clamped) : null;
@@ -281,6 +338,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       t.playedFrames = 0;
       t.queuedFrames = 0;
       t.underrun = false;
+      t.awaitingAudio = false;
+      t.cachedSeek = false;
 
       // If a successor had already been flushed into the worklet, reset it cleanly so it can be re-attached.
       if (this.next?.workletId !== undefined) {
@@ -297,18 +356,30 @@ export class AlbumAudio extends EventTarget implements MediaClock {
           ? Math.ceil(CACHED_SEEK_BUFFER_SECONDS * this.ctx.sampleRate)
           : undefined;
 
-      if (this.playing && this.worklet) {
+      if (this.playing && this.worklet && t.workletId !== undefined) {
         // Allocate a fresh worklet generation so any in-flight chunks from before the seek are ignored.
         // The stream only pushes after an await, so assigning the id now is race-free.
-        this.resetWorklet(t, startFrames);
+        const ctxSuspended = Boolean(this.ctx && this.ctx.state !== 'running');
+        const waitForFirstFrame = t.waitingPublic || this.contextStalled || ctxSuspended;
+        t.awaitingAudio = waitForFirstFrame;
+        this.resetWorklet(t, startFrames, waitForFirstFrame);
+        if (landed.cached && !waitForFirstFrame) this.waitingDeferredTrackId = t.workletId;
         t.stream.setCallbacks(this.makeActiveCallbacks(t));
         t.stream.activate();
         t.stream.setPaused(false);
         this.postWorklet({ type: 'play' });
         this.refreshNext();
-      } else if (!this.playing) {
-        this.resetWorklet(t.workletId !== undefined ? t : undefined, startFrames);
-        t.stream.setPaused(true);
+      } else {
+        t.awaitingAudio = true;
+        t.cachedSeek = landed.cached;
+        if (!this.playing) {
+          this.resetWorklet(
+            t.workletId !== undefined ? t : undefined,
+            startFrames,
+            t.workletId !== undefined,
+          );
+          t.stream.setPaused(true);
+        }
       }
     } else if (t.workletId === undefined) {
       // Not sounding yet (never played, or the format is still unknown): start here.
@@ -403,12 +474,16 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.playing &&
         !this.native &&
         this.current?.workletId !== undefined &&
-        !this.current.underrun
+        !this.current.underrun &&
+        !this.current.awaitingAudio
       ) {
+        this.current.waitingPublic = false;
         this.emit('playing');
       }
     } else if (ctx.state !== 'closed' && this.playing && !this.native && !this.contextStalled) {
       this.contextStalled = true;
+      this.clearWaitingGrace();
+      if (this.current) this.current.waitingPublic = true;
       this.emit('waiting');
       void ctx.resume().catch(() => {});
       const stalledTrack = this.current;
@@ -435,31 +510,43 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   private ensureWorklet(ctx: AudioContext): Promise<AudioWorkletNode> {
     if (this.worklet) return Promise.resolve(this.worklet);
-    this.workletReady ??= (async () => {
-      if (!ctx.audioWorklet || typeof AudioWorkletNode !== 'function') {
-        throw new UnsupportedStreamError('AudioWorklet is unavailable');
-      }
-      const url = URL.createObjectURL(new Blob([STREAM_WORKLET_CODE], { type: 'text/javascript' }));
-      this.workletUrl = url;
-      await ctx.audioWorklet.addModule(url);
-      if (this.ctx !== ctx || !this.gain) {
-        throw new Error('AudioContext closed during worklet initialization');
-      }
-      const node = new AudioWorkletNode(ctx, STREAM_WORKLET_NAME, {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
+    if (!this.workletReady) {
+      let url: string | undefined;
+      const ready = (async () => {
+        if (!ctx.audioWorklet || typeof AudioWorkletNode !== 'function') {
+          throw new UnsupportedStreamError('AudioWorklet is unavailable');
+        }
+        if (this.workletUrl) {
+          URL.revokeObjectURL(this.workletUrl);
+          this.workletUrl = undefined;
+        }
+        url = URL.createObjectURL(new Blob([STREAM_WORKLET_CODE], { type: 'text/javascript' }));
+        this.workletUrl = url;
+        await ctx.audioWorklet.addModule(url);
+        if (this.ctx !== ctx || !this.gain) {
+          throw new Error('AudioContext closed during worklet initialization');
+        }
+        const node = new AudioWorkletNode(ctx, STREAM_WORKLET_NAME, {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        node.port.onmessage = ({ data }: MessageEvent<WorkletMessage>) => {
+          this.onWorkletMessage(data);
+        };
+        node.connect(this.gain);
+        this.worklet = node;
+        return node;
+      })().catch((error: unknown) => {
+        if (url) {
+          URL.revokeObjectURL(url);
+          if (this.workletUrl === url) this.workletUrl = undefined;
+        }
+        if (this.workletReady === ready) this.workletReady = undefined;
+        throw error;
       });
-      node.port.onmessage = ({ data }: MessageEvent<WorkletMessage>) => {
-        this.onWorkletMessage(data);
-      };
-      node.connect(this.gain);
-      this.worklet = node;
-      return node;
-    })().catch((error: unknown) => {
-      this.workletReady = undefined;
-      throw error;
-    });
+      this.workletReady = ready;
+    }
     return this.workletReady;
   }
 
@@ -473,6 +560,14 @@ export class AlbumAudio extends EventTarget implements MediaClock {
           t.playedFrames = msg.playedFrames;
           t.statusCtxTime = msg.contextTime;
         }
+        if (
+          msg.playedFrames > 0 &&
+          this.waitingDeferredTrackId === msg.trackId &&
+          this.waitingGraceTimer === undefined
+        ) {
+          // Seek rendered cleanly before any underrun; disarm startup grace for later real stalls.
+          this.waitingDeferredTrackId = undefined;
+        }
         t.queuedFrames = msg.queuedFrames;
         t.stream?.notifyQueuedFrames(msg.queuedFrames);
       }
@@ -484,29 +579,63 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     }
 
     if (msg.type === 'underrun') {
-      if (t && msg.trackId === t.workletId && !t.underrun && this.playing) {
-        t.underrun = true;
-        t.playedFrames = msg.playedFrames;
-        t.statusCtxTime = msg.contextTime;
-        // Everything the failed stream delivered has now been heard.
-        if (t.streamFailed) return this.continueNatively(t);
-        this.emit('waiting');
+      if (!t || msg.trackId !== t.workletId || !this.playing) return;
+      t.underrun = true;
+      t.playedFrames = msg.playedFrames;
+      t.statusCtxTime = msg.contextTime;
+      // Everything the failed stream delivered has now been heard.
+      if (t.streamFailed) {
+        this.clearWaitingGrace();
+        return this.continueNatively(t);
       }
+      if (t.waitingPublic || this.waitingGraceTimer !== undefined) return;
+      if (this.waitingDeferredTrackId === msg.trackId && msg.playedFrames === 0) {
+        const trackId = msg.trackId;
+        this.waitingGraceTimer = window.setTimeout(() => {
+          this.waitingGraceTimer = undefined;
+          if (
+            this.waitingDeferredTrackId === trackId &&
+            this.current === t &&
+            t.workletId === trackId &&
+            t.underrun &&
+            this.playing &&
+            !this.native
+          ) {
+            this.waitingDeferredTrackId = undefined;
+            t.waitingPublic = true;
+            this.emit('waiting');
+          }
+        }, CACHED_SEEK_WAIT_GRACE_MS);
+        return;
+      }
+      if (this.waitingDeferredTrackId === msg.trackId) {
+        this.waitingDeferredTrackId = undefined;
+      }
+      t.waitingPublic = true;
+      this.emit('waiting');
       return;
     }
 
     if (msg.type === 'resumed') {
       if (t && msg.trackId === t.workletId) {
+        const needsPlaying = t.waitingPublic || t.awaitingAudio;
+        this.clearWaitingGrace();
         t.underrun = false;
+        t.awaitingAudio = false;
+        t.cachedSeek = false;
         t.playedFrames = msg.playedFrames;
         t.statusCtxTime = msg.contextTime;
-        if (this.playing) this.emit('playing');
+        if (this.playing && !this.contextStalled && this.ctx?.state === 'running' && needsPlaying) {
+          t.waitingPublic = false;
+          this.emit('playing');
+        }
       }
       return;
     }
 
     if (msg.type === 'trackEnded') {
       if (!t || msg.trackId !== t.workletId) return;
+      this.clearWaitingGrace();
       t.playedFrames = msg.playedFrames;
       t.statusCtxTime = msg.contextTime;
       if (this.next && msg.nextTrackId === this.next.workletId) {
@@ -659,18 +788,34 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     }
     const revision = ++this.playRevision;
     this.playing = true;
-    t.underrun = false;
+    const awaitingAudio = t.awaitingAudio;
+    const cachedSeek = t.cachedSeek;
+    t.underrun = awaitingAudio;
     this.emit('play');
+    if (revision !== this.playRevision || this.current !== t || !this.playing || this.native) {
+      return;
+    }
 
     if (this.nativeOnlyUrls.has(t.url)) {
       const startAt = t.pendingSeek ?? this.trackPosition(t);
       t.pendingSeek = undefined;
+      t.awaitingAudio = false;
+      t.cachedSeek = false;
       this.emit('waiting');
+      if (revision !== this.playRevision || this.current !== t || !this.playing || this.native) {
+        return;
+      }
       return this.startNative(t, revision, false, startAt);
     }
 
     this.unlockFallbackInGesture();
-    if (!t.stream?.isReady) this.emit('waiting');
+    if (!t.stream?.isReady || (awaitingAudio && !cachedSeek)) {
+      t.waitingPublic = true;
+      this.emit('waiting');
+      if (revision !== this.playRevision || this.current !== t || !this.playing || this.native) {
+        return;
+      }
+    }
 
     try {
       const ctx = this.ensureContext();
@@ -713,20 +858,62 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         return this.startNative(t, revision, false, t.pendingSeek ?? this.trackPosition(t));
       }
 
+      let pendingSeekLanded: ReturnType<TrackStream['seek']> = null;
       if (t.pendingSeek !== undefined && t.workletId === undefined) {
         // A seek requested before the format was known: start from there.
-        const landed = t.stream.seek(t.pendingSeek);
-        t.baseTime = landed?.time ?? 0;
+        pendingSeekLanded = t.stream.seek(t.pendingSeek);
+        t.baseTime = pendingSeekLanded?.time ?? 0;
         t.bufferedSeconds = Math.max(t.baseTime, t.stream.bufferedSeconds);
       }
       t.pendingSeek = undefined;
 
       if (t.workletId === undefined) {
-        t.underrun = false;
-        this.resetWorklet(t);
+        let latestAwaiting = t.awaitingAudio;
+        let latestCachedSeek = t.cachedSeek;
+        let hasAudioToRender = !t.stream.isFinished || t.stream.hasPrebufferedAudio;
+        let postSeekStart = (pendingSeekLanded !== null || latestAwaiting) && hasAudioToRender;
+        let isCachedSeek =
+          pendingSeekLanded !== null
+            ? pendingSeekLanded.cached
+            : latestAwaiting && latestCachedSeek;
+        if (postSeekStart && !isCachedSeek && !t.waitingPublic) {
+          const seekRev = this.seekRevision;
+          t.waitingPublic = true;
+          this.emit('waiting');
+          if (
+            revision !== this.playRevision ||
+            this.current !== t ||
+            !this.playing ||
+            this.native
+          ) {
+            return;
+          }
+          if (this.seekRevision !== seekRev) {
+            latestAwaiting = t.awaitingAudio;
+            latestCachedSeek = t.cachedSeek;
+            hasAudioToRender = !t.stream.isFinished || t.stream.hasPrebufferedAudio;
+            postSeekStart = latestAwaiting && hasAudioToRender;
+            isCachedSeek = latestAwaiting && latestCachedSeek;
+          }
+        }
+        const startFrames =
+          isCachedSeek && this.ctx
+            ? Math.ceil(CACHED_SEEK_BUFFER_SECONDS * this.ctx.sampleRate)
+            : undefined;
+        t.underrun = postSeekStart;
+        t.awaitingAudio = postSeekStart;
+        t.cachedSeek = false;
+        this.resetWorklet(t, startFrames, postSeekStart);
+        if (postSeekStart && isCachedSeek && !t.waitingPublic) {
+          this.waitingDeferredTrackId = t.workletId;
+        }
         t.stream.activate();
+      } else if (t.awaitingAudio) {
+        const latestCachedSeek = t.cachedSeek;
+        t.cachedSeek = false;
+        if (latestCachedSeek && !t.waitingPublic) this.waitingDeferredTrackId = t.workletId;
       }
-      if (!t.underrun) t.statusCtxTime = ctx.currentTime;
+      if (!t.underrun && !t.awaitingAudio) t.statusCtxTime = ctx.currentTime;
       this.postWorklet({ type: 'play' });
       this.didStart();
     } catch (error) {
@@ -805,12 +992,18 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     markNativeOnPlay: boolean,
     startAt = 0,
   ) {
+    if (revision !== this.playRevision || this.current !== t || !this.playing) return;
+    this.stopTick();
+    this.clearWaitingGrace();
     this.clearContextStall();
     t.stream?.abort();
     t.stream = undefined;
     t.workletId = undefined;
     t.endedInWorklet = false;
     t.pendingSeek = undefined;
+    t.awaitingAudio = false;
+    t.waitingPublic = false;
+    t.cachedSeek = false;
     this.postWorklet({ type: 'pause' });
     this.output?.pause();
 
@@ -872,6 +1065,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   pause() {
     ++this.playRevision;
+    this.clearWaitingGrace();
     this.clearContextStall();
     this.output?.pause();
     clearTimeout(this.preloadTimer);
@@ -879,10 +1073,15 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     // only pause active network reading on the current track.
     this.current?.stream?.setPaused(true);
     if (this.native) {
+      this.stopTick();
       this.native.pause();
       return;
     }
     if (!this.playing) return;
+    if (this.current) {
+      if (this.current.underrun) this.current.awaitingAudio = true;
+      this.current.waitingPublic = false;
+    }
     if (
       this.current?.workletId !== undefined &&
       !this.current.underrun &&
@@ -979,7 +1178,10 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     const t = this.current;
     this.emit('durationchange');
     this.emit('progress');
-    if (!t?.underrun) this.emit('playing');
+    if (t && !t.underrun && !t.awaitingAudio) {
+      t.waitingPublic = false;
+      this.emit('playing');
+    }
     this.emit('timeupdate');
     this.stopTick();
     // A listener may have paused, switched or destroyed the player.
@@ -1006,6 +1208,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   destroy() {
     this.src = '';
+    this.clearWaitingGrace();
     this.clearContextStall();
     if (this.fallback) {
       this.fallback.pause();

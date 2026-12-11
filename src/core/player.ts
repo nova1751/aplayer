@@ -64,6 +64,8 @@ class APlayer {
   private readonly originalClasses: Set<string>;
   private readonly mediaListeners = new AbortController();
   private playRevision = 0;
+  private seekRevision = 0;
+  private seekingCount = 0;
   /** Playback stopped because the source failed, so the next track should start by itself. */
   private resumeOnSwitch = false;
   /** The last media `pause` event was emitted by a native element reaching EOF. */
@@ -196,6 +198,10 @@ class APlayer {
       if (!this.paused) {
         this.setUIPaused();
       }
+    });
+
+    this.on('seeking', () => {
+      this.seekingCount++;
     });
 
     this.on('waiting', () => this.container.classList.toggle('aplayer-loading', !this.paused));
@@ -349,6 +355,7 @@ class APlayer {
 
   setAudio(audio: API.NormalizedTrack) {
     ++this.playRevision;
+    ++this.seekRevision;
     this.sourceFailed = false;
     this.cancelCustomSource();
     if (this.hls) {
@@ -462,11 +469,26 @@ class APlayer {
   seek(time: number) {
     if (!Number.isFinite(time)) return;
     cancelPendingMediaSessionSeek(this);
+    const rev = ++this.seekRevision;
+    const beforeSeeking = this.seekingCount;
+    const albumAudio = this.audio === this.albumAudio ? this.albumAudio : undefined;
+    const beforeAlbumSeekGen = albumAudio?.seekGeneration;
+    const track = this.currentTrack;
     time = Math.max(time, 0);
-    time = Math.min(time, this.duration);
+    if (this.duration > 0) time = Math.min(time, this.duration);
     this.audio.currentTime = time;
+    if (
+      this.seekRevision !== rev ||
+      this.seekingCount > beforeSeeking + 1 ||
+      (albumAudio &&
+        beforeAlbumSeekGen !== undefined &&
+        albumAudio.seekGeneration !== beforeAlbumSeekGen + 1) ||
+      this.currentTrack !== track
+    ) {
+      return;
+    }
     this.template.updateSeekPosition(time, this.duration);
-    this.bar.set('played', time / this.duration, 'width');
+    this.bar.set('played', this.duration > 0 ? time / this.duration : 0, 'width');
     this.template.ptime.innerHTML = utils.secondToTime(time);
   }
 

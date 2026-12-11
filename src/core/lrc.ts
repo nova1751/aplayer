@@ -109,6 +109,7 @@ class Lrc {
       this.player.notice(
         `LRC file request failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+      if (signal.aborted) return;
       this.render([[0, 'Not available']]);
     }
   }

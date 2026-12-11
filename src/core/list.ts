@@ -101,8 +101,9 @@ class List {
 
     const audios = normalizeTracks(input);
     if (!audios.length) return;
-    const wasSingle = !(this.audios.length > 1);
-    const wasEmpty = this.audios.length === 0;
+    const prevLength = this.audios.length;
+    const wasSingle = !(prevLength > 1);
+    const wasEmpty = prevLength === 0;
 
     this.player.template.appendTracks(audios);
     this.audios.push(...audios);
@@ -111,13 +112,26 @@ class List {
       this.player.container.classList.add('aplayer-withlist');
     }
 
-    this.player.randomOrder = utils.randomOrder(this.audios.length);
     if (wasEmpty) {
+      this.player.randomOrder = utils.randomOrder(this.audios.length);
       if (this.player.options.order === 'random') {
         this.switch(this.player.randomOrder[0]);
       } else {
         this.switch(0);
       }
+    } else {
+      const addedIndices = Array.from({ length: audios.length }, (_, i) => prevLength + i);
+      const currentPos = this.player.randomOrder.indexOf(this.index);
+      const prefix =
+        currentPos >= 0
+          ? this.player.randomOrder.slice(0, currentPos + 1)
+          : this.player.randomOrder;
+      const suffix =
+        currentPos >= 0
+          ? [...this.player.randomOrder.slice(currentPos + 1), ...addedIndices]
+          : [...addedIndices];
+      const shuffledSuffix = utils.randomOrder(suffix.length).map((i) => suffix[i]);
+      this.player.randomOrder = [...prefix, ...shuffledSuffix];
     }
     this.player.albumAudio?.refreshNext();
   }

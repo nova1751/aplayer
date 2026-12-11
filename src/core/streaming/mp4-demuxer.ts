@@ -559,10 +559,40 @@ export class Mp4Demuxer implements StreamDemuxer {
     stsc: Box,
     stts: Box,
   ): SampleTable | null {
+    const MAX_SAMPLES = 16_000_000;
     const szPos = stsz.start + stsz.headerSize;
+    if (szPos + 12 > stsz.end) return null;
     const uniformSize = readU32(buf, szPos + 4);
     const count = readU32(buf, szPos + 8);
-    if (count === 0) return null;
+    if (count === 0 || count > MAX_SAMPLES) return null;
+    if (uniformSize === 0 && szPos + 12 + count * 4 > stsz.end) return null;
+
+    const coPos = stco.start + stco.headerSize;
+    if (coPos + 8 > stco.end) return null;
+    const chunkCount = readU32(buf, coPos + 4);
+    const is64 = stco.type === 'co64';
+    const coEntrySize = is64 ? 8 : 4;
+    if (
+      chunkCount === 0 ||
+      chunkCount > MAX_SAMPLES ||
+      coPos + 8 + chunkCount * coEntrySize > stco.end
+    ) {
+      return null;
+    }
+
+    const scPos = stsc.start + stsc.headerSize;
+    if (scPos + 8 > stsc.end) return null;
+    const scCount = readU32(buf, scPos + 4);
+    if (scCount === 0 || scCount > MAX_SAMPLES || scPos + 8 + scCount * 12 > stsc.end) {
+      return null;
+    }
+
+    const tsPos = stts.start + stts.headerSize;
+    if (tsPos + 8 > stts.end) return null;
+    const tsCount = readU32(buf, tsPos + 4);
+    if (tsCount > MAX_SAMPLES || tsPos + 8 + tsCount * 8 > stts.end) {
+      return null;
+    }
 
     const sizes = new Uint32Array(count);
     if (uniformSize > 0) {
@@ -575,24 +605,24 @@ export class Mp4Demuxer implements StreamDemuxer {
       }
     }
 
-    const coPos = stco.start + stco.headerSize;
-    const chunkCount = readU32(buf, coPos + 4);
-    const is64 = stco.type === 'co64';
     const chunkOffsets = new Float64Array(chunkCount);
     let cp = coPos + 8;
     for (let i = 0; i < chunkCount; i++) {
       chunkOffsets[i] = is64 ? readU64(buf, cp) : readU32(buf, cp);
-      cp += is64 ? 8 : 4;
+      cp += coEntrySize;
     }
 
-    const scPos = stsc.start + stsc.headerSize;
-    const scCount = readU32(buf, scPos + 4);
     const scFirst: number[] = [];
     const scSamples: number[] = [];
     let sp = scPos + 8;
+    let prevFirst = 0;
     for (let i = 0; i < scCount; i++) {
-      scFirst.push(readU32(buf, sp));
-      scSamples.push(readU32(buf, sp + 4));
+      const first = readU32(buf, sp);
+      const perChunk = readU32(buf, sp + 4);
+      if (first < 1 || first > chunkCount || first <= prevFirst) return null;
+      prevFirst = first;
+      scFirst.push(first);
+      scSamples.push(perChunk);
       sp += 12;
     }
 
@@ -611,19 +641,27 @@ export class Mp4Demuxer implements StreamDemuxer {
         }
       }
     }
+    if (sampleIdx !== count) return null;
 
-    const tsPos = stts.start + stts.headerSize;
-    const tsCount = readU32(buf, tsPos + 4);
+    let totalSttsSamples = 0;
+    let checkTp = tsPos + 8;
+    for (let i = 0; i < tsCount; i++) {
+      totalSttsSamples += readU32(buf, checkTp);
+      if (totalSttsSamples > count) return null;
+      checkTp += 8;
+    }
+    if (totalSttsSamples !== count) return null;
+
     const sampleTimes = new Float64Array(count);
     const sampleDurations = new Uint32Array(count);
     let tp = tsPos + 8;
     let time = 0;
     let si = 0;
-    for (let i = 0; i < tsCount && si < count; i++) {
+    for (let i = 0; i < tsCount; i++) {
       const runLen = readU32(buf, tp);
       const delta = readU32(buf, tp + 4);
       tp += 8;
-      for (let k = 0; k < runLen && si < count; k++) {
+      for (let k = 0; k < runLen; k++) {
         sampleTimes[si] = time;
         sampleDurations[si] = delta;
         time += delta;
@@ -636,7 +674,14 @@ export class Mp4Demuxer implements StreamDemuxer {
 
   private trimBufferToNextSample() {
     const table = this.table;
-    if (!table || this.sampleIndex >= table.count) return;
+    if (!table) return;
+    if (this.sampleIndex >= table.count) {
+      if (this.buf.byteLength > 0) {
+        this.bufFileOffset += this.buf.byteLength;
+        this.buf = new Uint8Array(0);
+      }
+      return;
+    }
     const nextOffset = table.offsets[this.sampleIndex];
     const skip = nextOffset - this.bufFileOffset;
     if (skip > 0) {

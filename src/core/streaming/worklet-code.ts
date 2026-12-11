@@ -33,6 +33,7 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     this.minTrackId = 0;
     this.droppedIds = new Set();
     this.underrunTrackId = 0;
+    this.notifyStartTrackId = 0;
     this.quantaSinceStatus = 0;
     // Hold output until the head track has this many frames queued (or is complete).
     this.bufferFrames = START_FRAMES;
@@ -82,6 +83,10 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
       case 'pause':
         this.playing = false;
         this.underrunTrackId = 0;
+        if (this.bufferFrames > 0) {
+          const active = this.tracks[0];
+          this.notifyStartTrackId = active ? active.id : this.minTrackId;
+        }
         this.postStatus();
         break;
       case 'reset':
@@ -89,6 +94,7 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         this.minTrackId = msg.minTrackId || 0;
         this.droppedIds.clear();
         this.underrunTrackId = 0;
+        this.notifyStartTrackId = msg.notifyStart ? this.minTrackId : 0;
         this.quantaSinceStatus = 0;
         this.bufferFrames =
           typeof msg.bufferFrames === 'number' ? msg.bufferFrames : START_FRAMES;
@@ -151,6 +157,8 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         if (track.ended) {
           const finishedId = track.id;
           const totalPlayed = track.playedFrames;
+          if (this.underrunTrackId === finishedId) this.underrunTrackId = 0;
+          if (this.notifyStartTrackId === finishedId) this.notifyStartTrackId = 0;
           this.tracks.shift();
           const next = this.tracks[0];
           this.port.postMessage({
@@ -181,6 +189,17 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
       track.chunkOffset += take;
       track.queuedFrames -= take;
       track.playedFrames += take;
+      if (this.underrunTrackId === track.id || this.notifyStartTrackId === track.id) {
+        this.underrunTrackId = 0;
+        this.notifyStartTrackId = 0;
+        this.postStatus();
+        this.port.postMessage({
+          type: 'resumed',
+          trackId: track.id,
+          playedFrames: track.playedFrames,
+          contextTime: currentTime,
+        });
+      }
       if (track.chunkOffset >= chunkLen) {
         track.chunks.shift();
         track.chunkOffset = 0;
@@ -203,16 +222,6 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
           contextTime: currentTime,
         });
       }
-    } else if (written > 0 && this.underrunTrackId !== 0) {
-      this.underrunTrackId = 0;
-      this.postStatus();
-      const active = this.tracks[0];
-      this.port.postMessage({
-        type: 'resumed',
-        trackId: active ? active.id : 0,
-        playedFrames: active ? active.playedFrames : 0,
-        contextTime: currentTime,
-      });
     }
 
     this.quantaSinceStatus++;

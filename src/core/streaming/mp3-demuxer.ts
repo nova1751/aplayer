@@ -154,6 +154,11 @@ export class Mp3Demuxer implements StreamDemuxer {
   private expectedSampleRate = 0;
   /** Set for CBR streams, where frame `j` starts about `dataOffset + j * frameBytes`. */
   private cbr?: { frameBytes: number; bitrateKbps: number };
+  private hasVbrTag = false;
+  private observedAudioBytes = 0;
+  private observedAudioFrames = 0;
+  private observedHighWaterByte = 0;
+  private observingSequential = true;
   /** After a seek: the first sync must be confirmed by a second header before it is trusted. */
   private resyncPending = false;
   /** CBR seek: the audio frame index the plan's `streamSample` refers to. */
@@ -185,7 +190,9 @@ export class Mp3Demuxer implements StreamDemuxer {
     const totalLength = contentLength ?? this.contentLength;
     const clampedSec = Math.max(
       0,
-      fmt.duration ? Math.min(targetSeconds, fmt.duration) : targetSeconds,
+      fmt.duration && (this.cbr || this.hasVbrTag)
+        ? Math.min(targetSeconds, fmt.duration)
+        : targetSeconds,
     );
     const targetSample = Math.round(clampedSec * fmt.sampleRate);
     // Seeking to 0 starts at frame 0 and must still trim LAME's encoderDelay.
@@ -235,7 +242,9 @@ export class Mp3Demuxer implements StreamDemuxer {
     }
 
     if (fmt.byteRate && fmt.byteRate > 0) {
-      const byteOffset = fmt.dataOffset + Math.floor(warmupSec * fmt.byteRate);
+      const dataSize = this.audioDataBytes ?? (totalLength ? totalLength - fmt.dataOffset : 0);
+      let byteOffset = fmt.dataOffset + Math.floor(warmupSec * fmt.byteRate);
+      if (dataSize > 0) byteOffset = Math.min(byteOffset, fmt.dataOffset + dataSize);
       return {
         byteOffset,
         targetSample,
@@ -254,6 +263,18 @@ export class Mp3Demuxer implements StreamDemuxer {
     this.resyncPending = true;
     this.skipFrames = 0;
     this.seekFrame = this.cbr ? Math.round(this.sampleCursor / this.samplesPerFrame) : undefined;
+    this.observingSequential = target.byteOffset === (this.format?.dataOffset ?? 0);
+  }
+
+  private isTrailingId3v1(offset: number): boolean {
+    const tailLen = this.buf.byteLength - offset;
+    return (
+      tailLen >= 3 &&
+      tailLen <= 128 &&
+      this.buf[offset] === 0x54 &&
+      this.buf[offset + 1] === 0x41 &&
+      this.buf[offset + 2] === 0x47
+    );
   }
 
   /**
@@ -264,9 +285,11 @@ export class Mp3Demuxer implements StreamDemuxer {
   private confirmSeekSync(header: Mp3FrameHeader, eof: boolean): boolean | 'wait' {
     if (!eof) {
       if (this.buf.byteLength < header.frameLength + 4) return 'wait';
-      const next = parseMp3FrameHeader(this.buf, header.frameLength);
-      if (!next || next.sampleRate !== header.sampleRate || next.channels !== header.channels) {
-        return false;
+      if (!this.isTrailingId3v1(header.frameLength)) {
+        const next = parseMp3FrameHeader(this.buf, header.frameLength);
+        if (!next || next.sampleRate !== header.sampleRate || next.channels !== header.channels) {
+          return false;
+        }
       }
     }
     this.resyncPending = false;
@@ -341,12 +364,13 @@ export class Mp3Demuxer implements StreamDemuxer {
         break;
       }
 
-      // Before format lock, require either EOF or a second valid sync header right after frame 0
-      // to guard against false 0xFFE sync hits inside non-ID3 metadata.
+      // Before format lock, require either EOF, a trailing ID3v1 tag, or a second valid sync header
+      // right after frame 0 to guard against false 0xFFE sync hits inside non-ID3 metadata.
       if (!this.format && !eof) {
         if (this.buf.byteLength < header.frameLength + 4) break;
-        const nextHeader = parseMp3FrameHeader(this.buf, header.frameLength);
-        if (!nextHeader || nextHeader.sampleRate !== header.sampleRate) {
+        const trailingId3v1 = this.isTrailingId3v1(header.frameLength);
+        const nextHeader = trailingId3v1 ? null : parseMp3FrameHeader(this.buf, header.frameLength);
+        if (!trailingId3v1 && (!nextHeader || nextHeader.sampleRate !== header.sampleRate)) {
           this.consume(1);
           continue;
         }
@@ -383,8 +407,11 @@ export class Mp3Demuxer implements StreamDemuxer {
             ? this.contentLength - dataOffset
             : undefined);
         this.audioDataBytes = rawBytes;
+        this.observedHighWaterByte = dataOffset;
+        this.observingSequential = true;
         this.toc = xing?.toc;
-        // `Info` is LAME's CBR tag; a stream without any tag is treated as CBR too.
+        this.hasVbrTag = Boolean(xing && xing.tag !== 'Info');
+        // `Info` is LAME's CBR tag; a stream without any tag is treated as CBR until bitrate varies.
         if (!xing || xing.tag === 'Info') {
           this.cbr = {
             frameBytes:
@@ -422,6 +449,41 @@ export class Mp3Demuxer implements StreamDemuxer {
 
         // Xing / Info / VBRI frame is a silent metadata frame — do not decode it as audio.
         if (xing) continue;
+      }
+
+      let statsUpdated = false;
+      if (this.observingSequential && frameOffset >= this.observedHighWaterByte) {
+        this.observedAudioBytes += frameBytes.byteLength;
+        this.observedAudioFrames++;
+        this.observedHighWaterByte = frameOffset + frameBytes.byteLength;
+        statsUpdated = true;
+      }
+      if (this.cbr && header.bitrateKbps !== this.cbr.bitrateKbps) {
+        // Untagged VBR stream: bitrate changed after frame 0, so drop the CBR assumption
+        // and switch to an observed average byteRate estimate for subsequent seeks.
+        this.cbr = undefined;
+        statsUpdated = true;
+      }
+      if (
+        statsUpdated &&
+        !this.cbr &&
+        !this.hasVbrTag &&
+        this.format &&
+        this.observedAudioFrames > 0
+      ) {
+        const observedSec = (this.observedAudioFrames * header.samplesPerFrame) / header.sampleRate;
+        if (observedSec > 0) {
+          const byteRate = this.observedAudioBytes / observedSec;
+          const duration =
+            this.audioDataBytes && byteRate > 0
+              ? this.audioDataBytes / byteRate
+              : this.format.duration;
+          this.format = {
+            ...this.format,
+            byteRate,
+            duration,
+          };
+        }
       }
 
       packets.push({

@@ -4,7 +4,8 @@
  * When sourceRate === targetRate this is a zero-allocation pass-through so
  * sample-accurate playback stays bit-exact. When rates differ (for example a
  * 44.1 kHz track playing on a 48 kHz AudioContext), the 4-sample history and
- * fractional phase carry smoothly across chunk boundaries with no clicks or drift.
+ * integer-exact frame accounting carry smoothly across chunk boundaries with
+ * no clicks, drift, or chunk-size-dependent output length variation.
  */
 export class StreamingResampler {
   readonly sourceRate: number;
@@ -12,9 +13,11 @@ export class StreamingResampler {
   readonly channels: number;
   private readonly ratio: number;
   private readonly passthrough: boolean;
-  private phase = 0;
+  private totalIn = 0;
+  private totalOut = 0;
   private history: Float32Array[] = [];
   private primed = false;
+  private flushed = false;
 
   constructor(sourceRate: number, targetRate: number, channels: number) {
     this.sourceRate = sourceRate;
@@ -30,8 +33,10 @@ export class StreamingResampler {
   }
 
   reset() {
-    this.phase = 0;
+    this.totalIn = 0;
+    this.totalOut = 0;
     this.primed = false;
+    this.flushed = false;
     for (const h of this.history) h.fill(0);
   }
 
@@ -41,37 +46,45 @@ export class StreamingResampler {
     if (inLen === 0) return input;
 
     const chCount = Math.min(this.channels, input.length);
-    // Build contiguous padded view per channel: [4 history samples, ...input]
-    const totalLen = 4 + inLen;
     if (!this.primed) {
-      // Prime history with first sample so output[0] starts cleanly at src[0] (index 4).
+      // Prime 4-sample history with first sample so output[0] starts cleanly at src[0].
       for (let c = 0; c < chCount; c++) {
         const first = input[c][0] ?? 0;
         this.history[c].fill(first);
       }
       this.primed = true;
-      this.phase = 4;
     }
 
-    // Catmull-Rom needs i-1, i, i+1, i+2 < totalLen, so floor(p) <= totalLen - 3 (p < totalLen - 2).
-    const limit = totalLen - 2;
+    // Window spans source coordinates [windowStart, this.totalIn + inLen - 1] where
+    // local index 0..3 is history and 4..4+inLen-1 is `input`.
+    const windowStart = this.totalIn - 4;
+    // Catmull-Rom needs i-1, i, i+1, i+2 < totalLen, so global source floor(pos) <= totalIn + inLen - 3,
+    // equivalently pos < totalIn + inLen - 2 (tested with exact integer arithmetic).
+    const limitGlobal = this.totalIn + inLen - 2;
     let outLen = 0;
-    if (this.phase < limit) {
-      outLen = Math.ceil((limit - this.phase) / this.ratio);
-      while (outLen > 0 && Math.floor(this.phase + (outLen - 1) * this.ratio) >= limit) {
+    if (limitGlobal > 0 && this.totalOut * this.sourceRate < limitGlobal * this.targetRate) {
+      const targetEnd = Math.ceil((limitGlobal * this.targetRate) / this.sourceRate);
+      outLen = Math.max(0, targetEnd - this.totalOut);
+      while (
+        outLen > 0 &&
+        (this.totalOut + outLen - 1) * this.sourceRate >= limitGlobal * this.targetRate
+      ) {
         outLen--;
       }
+      while ((this.totalOut + outLen) * this.sourceRate < limitGlobal * this.targetRate) {
+        outLen++;
+      }
     }
-    const output: Float32Array[] = [];
 
+    const output: Float32Array[] = [];
     for (let c = 0; c < chCount; c++) {
       const hist = this.history[c];
       const src = input[c];
       const out = new Float32Array(outLen);
       const sampleAt = (idx: number) => (idx < 4 ? hist[idx] : src[idx - 4]);
 
-      let p = this.phase;
       for (let o = 0; o < outLen; o++) {
+        const p = (this.totalOut + o) * this.ratio - windowStart;
         const i = Math.floor(p);
         const t = p - i;
         const y0 = sampleAt(i - 1);
@@ -82,7 +95,6 @@ export class StreamingResampler {
         const a1 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3;
         const a2 = -0.5 * y0 + 0.5 * y2;
         out[o] = ((a0 * t + a1) * t + a2) * t + y1;
-        p += this.ratio;
       }
       output.push(out);
 
@@ -95,13 +107,15 @@ export class StreamingResampler {
       }
     }
 
-    this.phase = this.phase + outLen * this.ratio - inLen;
+    this.totalIn += inLen;
+    this.totalOut += outLen;
     return output;
   }
 
-  /** Flush the 2 remaining lookahead samples at end-of-stream. */
+  /** Flush the 2 remaining lookahead samples at end-of-stream (one-shot per reset). */
   flush(): Float32Array[] | null {
-    if (this.passthrough || !this.primed) return null;
+    if (this.passthrough || !this.primed || this.flushed) return null;
+    this.flushed = true;
     const pad: Float32Array[] = [];
     for (let c = 0; c < this.channels; c++) {
       const last = this.history[c][3] ?? 0;
