@@ -74,6 +74,9 @@ jobs:
           path: release
       - run: pnpm install --frozen-lockfile
       - name: Start audio output for headless browser tests
+        env:
+          # PulseAudio, like Firefox, refuses to run as root under a HOME owned by another user.
+          HOME: /root
         run: |
           find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
             -exec sed -i 's|http://azure\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' {} +
@@ -89,7 +92,6 @@ jobs:
           # The container runs as root; Firefox refuses to start under a HOME owned by another user.
           HOME: /root
         run: |
-          shopt -s nullglob
-          tarballs=(release/*.tgz)
-          test "${#tarballs[@]}" -eq 1
-          node scripts/test-package.ts --tarball "${tarballs[0]}" -- ${{ matrix.projects }}
+          set -- release/*.tgz
+          test "$#" -eq 1 && test -f "$1"
+          node scripts/test-package.ts --tarball "$1" -- ${{ matrix.projects }}
