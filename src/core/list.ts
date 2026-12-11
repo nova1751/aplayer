@@ -1,7 +1,7 @@
-import type APlayer from './player.js';
-import type { Track, NormalizedTrack } from '../types.js';
-import { normalizeTracks } from './options.js';
-import utils from './utils.js';
+import type APlayer from './player';
+import type { Track, NormalizedTrack } from '../types';
+import { normalizeTracks } from './options';
+import utils from './utils';
 
 class List {
   index: number;

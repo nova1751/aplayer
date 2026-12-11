@@ -1,4 +1,4 @@
-import type Template from './template.js';
+import type Template from './template';
 
 class Bar {
   private readonly elements: Pick<Template, 'volume' | 'played' | 'loaded'>;

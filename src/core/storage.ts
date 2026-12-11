@@ -1,4 +1,4 @@
-import type APlayer from './player.js';
+import type APlayer from './player';
 
 class Storage {
   private readonly storageName: string;

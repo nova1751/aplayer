@@ -1,11 +1,11 @@
-import type { MediaClock } from '../types.js';
+import type { MediaClock } from '../types';
 import {
   AudioHttpError,
   isRetryableStreamError,
   TrackStream,
   UnsupportedStreamError,
-} from './streaming/track-stream.js';
-import { STREAM_WORKLET_CODE, STREAM_WORKLET_NAME } from './streaming/worklet-code.js';
+} from './streaming/track-stream';
+import { STREAM_WORKLET_CODE, STREAM_WORKLET_NAME } from './streaming/worklet-code';
 
 type StreamTrack = {
   id: number;

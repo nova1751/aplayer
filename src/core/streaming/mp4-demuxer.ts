@@ -1,4 +1,4 @@
-import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types.js';
+import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 
 interface Box {
   type: string;

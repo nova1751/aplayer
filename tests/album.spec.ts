@@ -522,17 +522,19 @@ test('compressed FLAC tracks stream progressively through WebCodecs AudioDecoder
 
 test('the MP3 decoder delay is measured per engine', async ({ page, browserName }) => {
   await page.goto('/');
-  const { build } = await import('esbuild');
-  const bundle = await build({
-    entryPoints: [
-      fileURLToPath(new URL('../src/core/streaming/mp3-decoder-delay.ts', import.meta.url)),
-    ],
-    bundle: true,
+  const { build } = await import('tsdown');
+  const { bundles } = await build({
+    entry: [fileURLToPath(new URL('../src/core/streaming/mp3-decoder-delay.ts', import.meta.url))],
     format: 'iife',
     globalName: 'mp3Delay',
     write: false,
+    dts: false,
+    clean: false,
+    config: false,
+    logLevel: 'silent',
   });
-  await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+  const chunk = bundles[0]!.chunks.find((c) => c.type === 'chunk')!;
+  await page.addScriptTag({ content: chunk.code });
   const delay = await page.evaluate(() =>
     typeof AudioDecoder === 'function'
       ? (

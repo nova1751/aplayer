@@ -27,20 +27,20 @@
   "exports": {
     ".": {
       "import": {
-        "types": "./dist/types/index.d.ts",
+        "types": "./dist/aplayer.d.mts",
         "default": "./dist/aplayer.mjs"
       },
       "require": {
-        "types": "./dist/types/index.d.cts",
+        "types": "./dist/aplayer.d.cts",
         "default": "./dist/aplayer.cjs"
       }
     },
     "./style.css": {
-      "types": "./dist/types/style.d.ts",
+      "types": "./dist/style.d.ts",
       "default": "./dist/APlayer.min.css"
     },
     "./dist/APlayer.min.css": {
-      "types": "./dist/types/style.d.ts",
+      "types": "./dist/style.d.ts",
       "default": "./dist/APlayer.min.css"
     },
     "./dist/APlayer.min.js": "./dist/APlayer.min.js",
@@ -58,7 +58,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build": "pnpm run typecheck && node scripts/build.ts && tsc -p tsconfig.build.json && node scripts/cjs-types.ts",
+    "build": "pnpm run typecheck && tsdown --logLevel warn",
     "prepack": "pnpm run build",
     "test": "pnpm run test:unit && pnpm run build && playwright test",
     "test:package": "node scripts/test-package.ts",
@@ -74,11 +74,11 @@
     "@biomejs/biome": "2.6.10",
     "@playwright/test": "1.65.2",
     "@types/node": "24.19.4",
-    "esbuild": "0.28.2",
     "sass": "1.108.2",
+    "tsdown": "0.23.9",
     "typescript": "7.0.2"
   },
-  "types": "./dist/types/index.d.ts",
+  "types": "./dist/aplayer.d.mts",
   "packageManager": "pnpm@11.16.0",
   "devEngines": {
     "runtime": {

@@ -1,4 +1,4 @@
-import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types.js';
+import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 
 const CRC8_TABLE = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {

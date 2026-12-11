@@ -1,4 +1,4 @@
-import type Player from '../../src/index.js';
+import type Player from '../../src/index';
 declare const APlayer: typeof Player;
 
 // Generate one master recording, then cut its PCM frames without fades or padding.

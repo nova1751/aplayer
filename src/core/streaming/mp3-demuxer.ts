@@ -1,4 +1,4 @@
-import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types.js';
+import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 
 const MPEG1_L3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
 const MPEG2_L3_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];

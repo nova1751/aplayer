@@ -5,5 +5,12 @@
     "types": ["node"],
     "allowImportingTsExtensions": true
   },
-  "include": ["scripts", "tests", "examples", "playwright.config.ts", "src/assets.d.ts"]
+  "include": [
+    "scripts",
+    "tests",
+    "examples",
+    "playwright.config.ts",
+    "tsdown.config.ts",
+    "src/assets.d.ts"
+  ]
 }

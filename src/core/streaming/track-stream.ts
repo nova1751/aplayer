@@ -1,8 +1,8 @@
-import { type ContainerKind, createDemuxer, detectContainer } from './demuxer.js';
-import { mp3DecoderDelay } from './mp3-decoder-delay.js';
-import { StreamingResampler } from './resampler.js';
-import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types.js';
-import { decodePcmPacket } from './wav-demuxer.js';
+import { type ContainerKind, createDemuxer, detectContainer } from './demuxer';
+import { mp3DecoderDelay } from './mp3-decoder-delay';
+import { StreamingResampler } from './resampler';
+import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
+import { decodePcmPacket } from './wav-demuxer';
 
 export class AudioHttpError extends Error {
   constructor(readonly status: number) {

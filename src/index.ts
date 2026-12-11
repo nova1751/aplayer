@@ -1,2 +1,2 @@
-export { default } from './core/player.js';
-export type { Track, Options, Events, MediaClock, CustomSource } from './types.js';
+export { default } from './core/player';
+export type { Track, Options, PlayerEvents as Events, MediaClock, CustomSource } from './types';

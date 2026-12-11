@@ -1,6 +1,6 @@
-import type APlayer from './player.js';
-import utils from './utils.js';
-import Icons from './icons.js';
+import type APlayer from './player';
+import utils from './utils';
+import Icons from './icons';
 
 interface DragHandlers {
   start?: () => void;

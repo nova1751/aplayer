@@ -1,17 +1,17 @@
-import type * as API from '../types.js';
-import { connectMediaSession } from './media-session.js';
-import { AlbumAudio } from './album-audio.js';
+import type * as API from '../types';
+import { connectMediaSession } from './media-session';
+import { AlbumAudio } from './album-audio';
 
-import utils from './utils.js';
-import Icons from './icons.js';
-import handleOption from './options.js';
-import Template from './template.js';
-import Bar from './bar.js';
-import Storage from './storage.js';
-import Lrc from './lrc.js';
-import Controller from './controller.js';
-import Events from './events.js';
-import List from './list.js';
+import utils from './utils';
+import Icons from './icons';
+import handleOption from './options';
+import Template from './template';
+import Bar from './bar';
+import Storage from './storage';
+import Lrc from './lrc';
+import Controller from './controller';
+import Events from './events';
+import List from './list';
 
 const instances = new Set<APlayer>();
 const playerClasses = [
@@ -569,7 +569,7 @@ class APlayer {
   /**
    * bind events
    */
-  on<K extends keyof API.Events>(name: K, callback: (value: API.Events[K]) => void) {
+  on<K extends keyof API.PlayerEvents>(name: K, callback: (value: API.PlayerEvents[K]) => void) {
     return this.events.on(name, callback);
   }
 
@@ -707,7 +707,7 @@ class APlayer {
 declare namespace APlayer {
   export type Options = API.Options;
   export type Track = API.Track;
-  export type Events = API.Events;
+  export type Events = API.PlayerEvents;
   export type MediaClock = API.MediaClock;
   export type MediaEvent = API.MediaEvent;
 }

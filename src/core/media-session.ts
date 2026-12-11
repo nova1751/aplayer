@@ -1,5 +1,5 @@
-import type APlayer from './player.js';
-import type { NormalizedTrack } from '../types.js';
+import type APlayer from './player';
+import type { NormalizedTrack } from '../types';
 
 // Browsers expose one MediaSession per document, even if it contains several players.
 let owner: APlayer | undefined;

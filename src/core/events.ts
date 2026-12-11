@@ -1,4 +1,4 @@
-import type { Events as EventMap, MediaEvent } from '../types.js';
+import type { PlayerEvents as EventMap, MediaEvent } from '../types';
 
 class Events {
   private readonly listeners = new Map<keyof EventMap, Set<(data: unknown) => void>>();

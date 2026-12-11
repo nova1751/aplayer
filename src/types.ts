@@ -1,4 +1,4 @@
-import type APlayer from './core/player.js';
+import type APlayer from './core/player';
 
 export type CustomSource = (
   audio: HTMLAudioElement,
@@ -115,7 +115,7 @@ export type MediaEvent =
   | 'volumechange'
   | 'waiting';
 
-export type Events = Record<MediaEvent, Event> &
+export type PlayerEvents = Record<MediaEvent, Event> &
   Record<
     'destroy' | 'listshow' | 'listhide' | 'listclear' | 'noticehide' | 'lrcshow' | 'lrchide',
     void

@@ -1,4 +1,4 @@
-import type { Options, PlayerOptions, Track, NormalizedTrack } from '../types.js';
+import type { Options, PlayerOptions, Track, NormalizedTrack } from '../types';
 
 export function normalizeTracks(input: Track | readonly Track[] = []): NormalizedTrack[] {
   const tracks: readonly Track[] = 'url' in input ? [input] : input;

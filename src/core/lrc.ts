@@ -1,5 +1,5 @@
-import type APlayer from './player.js';
-import type { Track } from '../types.js';
+import type APlayer from './player';
+import type { Track } from '../types';
 type Cue = [time: number, text: string];
 
 class Lrc {

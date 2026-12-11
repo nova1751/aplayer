@@ -1,6 +1,6 @@
-import type { PlayerOptions, NormalizedTrack } from '../types.js';
-import Icons from './icons.js';
-import utils from './utils.js';
+import type { PlayerOptions, NormalizedTrack } from '../types';
+import Icons from './icons';
+import utils from './utils';
 import playerMarkup from '../template/player.html';
 
 class Template {

@@ -1,4 +1,4 @@
-import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types.js';
+import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   if (a.byteLength === 0) return b;

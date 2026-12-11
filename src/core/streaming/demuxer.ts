@@ -1,11 +1,11 @@
-import { FlacDemuxer } from './flac-demuxer.js';
-import { Mp3Demuxer } from './mp3-demuxer.js';
-import { Mp4Demuxer } from './mp4-demuxer.js';
-import type { ContainerKind } from './sniff.js';
-import type { StreamDemuxer } from './types.js';
-import { WavDemuxer } from './wav-demuxer.js';
+import { FlacDemuxer } from './flac-demuxer';
+import { Mp3Demuxer } from './mp3-demuxer';
+import { Mp4Demuxer } from './mp4-demuxer';
+import type { ContainerKind } from './sniff';
+import type { StreamDemuxer } from './types';
+import { WavDemuxer } from './wav-demuxer';
 
-export { type ContainerKind, detectContainer } from './sniff.js';
+export { type ContainerKind, detectContainer } from './sniff';
 
 export function createDemuxer(kind: ContainerKind, contentLength?: number): StreamDemuxer {
   switch (kind) {
