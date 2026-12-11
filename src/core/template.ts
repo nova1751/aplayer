@@ -151,6 +151,12 @@ class Template {
     });
     this.listOl.append(fragment);
     this.listCurs = Array.from(this.listOl.querySelectorAll<HTMLElement>('.aplayer-list-cur'));
+    this.syncListIndexWidth();
+  }
+
+  syncListIndexWidth() {
+    const digits = Math.max(1, String(this.listOl.children.length).length);
+    this.listOl.style.setProperty('--aplayer-list-index-width', `${digits}ch`);
   }
 }
 

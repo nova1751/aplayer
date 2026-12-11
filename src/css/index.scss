@@ -673,6 +673,10 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                     outline-offset: -2px;
                 }
                 .aplayer-list-index {
+                    display: inline-block;
+                    min-width: var(--aplayer-list-index-width, 2ch);
+                    text-align: center;
+                    font-variant-numeric: tabular-nums;
                     color: #666;
                     margin-right: 12px;
                     cursor: pointer;

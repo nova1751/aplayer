@@ -154,6 +154,7 @@ class List {
         for (let i = index; i < list.length; i++) {
           list[i].getElementsByClassName('aplayer-list-index')[0].textContent = String(i);
         }
+        this.player.template.syncListIndexWidth();
         if (this.audios.length === 1) {
           this.player.container.classList.remove('aplayer-withlist');
         }
@@ -244,6 +245,7 @@ class List {
     }
     this.player.template.listOl.replaceChildren();
     this.player.template.listCurs = [];
+    this.player.template.syncListIndexWidth();
     this.player.bar.set('played', 0, 'width');
     this.player.template.updateSeekPosition(0, 0);
     this.player.template.ptime.textContent = utils.secondToTime(0);

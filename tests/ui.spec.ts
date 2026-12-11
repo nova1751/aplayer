@@ -326,3 +326,48 @@ test('fixed and embedded touch controls have compact gaps and distinct tap targe
     }
   }
 });
+
+test('playlist indices are centered and keep titles left-aligned across digit widths', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const audio = Array.from({ length: 12 }, (_, i) => ({
+      name: `Track ${i + 1}`,
+      artist: 'Artist',
+      url: '/a.wav',
+    }));
+    window.player = new window.APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      preload: 'none',
+      audio,
+    });
+  });
+
+  const root = page.locator('#player');
+  const firstIndex = root.locator('.aplayer-list-index').nth(0);
+  const tenthIndex = root.locator('.aplayer-list-index').nth(9);
+  await expect(firstIndex).toHaveCSS('text-align', 'center');
+  await expect(firstIndex).toHaveCSS('font-variant-numeric', 'tabular-nums');
+
+  const firstTitle = (await root.locator('.aplayer-list-title').nth(0).boundingBox())!;
+  const tenthTitle = (await root.locator('.aplayer-list-title').nth(9).boundingBox())!;
+  expect(Math.abs(firstTitle.x - tenthTitle.x)).toBeLessThan(0.5);
+
+  const firstBox = (await firstIndex.boundingBox())!;
+  const tenthBox = (await tenthIndex.boundingBox())!;
+  expect(Math.abs(firstBox.width - tenthBox.width)).toBeLessThan(0.5);
+
+  // Removing back to single-digit length updates the width variable and keeps titles aligned.
+  await page.evaluate(() => {
+    for (let i = 0; i < 3; i++) window.player.list.remove(window.player.list.audios.length - 1);
+  });
+  const widthVar = await root
+    .locator('.aplayer-list ol')
+    .evaluate((el) => (el as HTMLElement).style.getPropertyValue('--aplayer-list-index-width'));
+  expect(widthVar).toBe('1ch');
+  const title1 = (await root.locator('.aplayer-list-title').nth(0).boundingBox())!;
+  const title9 = (await root.locator('.aplayer-list-title').nth(8).boundingBox())!;
+  expect(Math.abs(title1.x - title9.x)).toBeLessThan(0.5);
+});
