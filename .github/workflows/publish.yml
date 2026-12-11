@@ -10,6 +10,10 @@ concurrency:
 jobs:
   verify:
     uses: ./.github/workflows/ci.yml
+    with:
+      # The tag's prepare-release run already tested this tarball in every browser,
+      # and the step below proves the rebuilt package is byte-identical to it.
+      skip_browsers: true
   publish:
     needs: verify
     runs-on: ubuntu-latest

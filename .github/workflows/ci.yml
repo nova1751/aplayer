@@ -2,8 +2,16 @@ name: Check installable package
 on:
   push:
     branches: [main]
+    # Docs-only changes cannot break the build; a release tag still runs everything.
+    paths-ignore: ['**.md', 'LICENSE']
   pull_request:
+    paths-ignore: ['**.md', 'LICENSE']
   workflow_call:
+    inputs:
+      skip_browsers:
+        description: Build and verify the package only, without the browser matrix
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -41,6 +49,8 @@ jobs:
 
   browser:
     needs: package
+    # `inputs` is empty on push and pull_request, where !null runs the matrix.
+    if: ${{ !inputs.skip_browsers }}
     runs-on: ubuntu-latest
     container:
       # Pre-baked Chromium, Firefox, WebKit and all OS libraries; avoids apt mirror
