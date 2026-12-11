@@ -164,6 +164,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       candidate.stream?.setCallbacks(this.makeActiveCallbacks(candidate));
       if (!wasPlaying) candidate.stream?.setPaused(true);
     } else if (reusePreloaded && candidate) {
+      candidate.id = this.nextTrackId++;
       this.current = candidate;
       this.playing = false;
       this.postWorklet({ type: 'pause' });
@@ -606,6 +607,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     ) {
       return;
     }
+    // Always allocate an id strictly above any prior reset's minTrackId (e.g. after a seek on current).
+    next.id = this.nextTrackId++;
     next.inWorklet = true;
     next.stream.activate();
   }
@@ -682,6 +685,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       t.pendingSeek = undefined;
 
       if (!t.inWorklet) {
+        t.id = this.nextTrackId++;
         this.postWorklet({ type: 'reset', minTrackId: t.id });
         t.inWorklet = true;
         t.stream.activate();

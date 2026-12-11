@@ -831,3 +831,87 @@ test('LAME MP3 tracks stream gaplessly through WebCodecs AudioDecoder', async ({
   await expect(root.locator('.aplayer-title')).toHaveText('MP3 2', { timeout: 5000 });
   expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-mp3/track-1.mp3');
 });
+
+test('seeking after the next track preloaded still plays the next track without stalling', async ({
+  page,
+}) => {
+  // 10 s track > HIGH_WATER_SECONDS (6 s) and < PRELOAD_SECONDS (30 s): track 2 preloads
+  // while track 1 is still streaming (not yet endedInWorklet). Seeking track 1 bumps the
+  // worklet minTrackId; track 2 must receive a fresh trackId when attached so the worklet
+  // does not drop its frames and stall at 00:00.
+  const longTrack = wav(0, rate * 10);
+  const nextTrack = wav(rate * 10, rate * 3);
+  let nextRequests = 0;
+
+  await page.route('**/seek-preload/track-0.wav', (route) => {
+    const range = route.request().headers().range;
+    if (range) {
+      const m = /bytes=(\d+)-(\d*)/.exec(range);
+      const start = m ? Number(m[1]) : 0;
+      const end = m?.[2] ? Number(m[2]) : longTrack.byteLength - 1;
+      const slice = longTrack.subarray(start, end + 1);
+      return route.fulfill({
+        status: 206,
+        body: slice,
+        headers: {
+          'content-type': 'audio/wav',
+          'accept-ranges': 'bytes',
+          'content-range': `bytes ${start}-${end}/${longTrack.byteLength}`,
+          'content-length': String(slice.byteLength),
+        },
+      });
+    }
+    return route.fulfill({
+      body: longTrack,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(longTrack.byteLength),
+      },
+    });
+  });
+  await page.route('**/seek-preload/track-1.wav', (route) => {
+    nextRequests++;
+    return route.fulfill({
+      body: nextTrack,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(nextTrack.byteLength),
+      },
+    });
+  });
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      preload: 'none',
+      audio: [
+        { name: 'Long 1', url: '/seek-preload/track-0.wav' },
+        { name: 'Next 2', url: '/seek-preload/track-1.wav' },
+      ],
+    });
+    Object.assign(window, { player });
+  });
+
+  const root = page.locator('#player');
+  await root.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.2);
+  // Wait for track 2 preload to be requested while track 1 is still mid-stream.
+  await expect.poll(() => nextRequests, { timeout: 5000 }).toBe(1);
+  await page.waitForTimeout(300);
+
+  // Seek track 1 close to the end — this bumps worklet minTrackId while track 2 is preloaded.
+  await page.evaluate(() => window.player.seek(9.3));
+
+  // Track 2 must take over and actually advance (not stall at 00:00).
+  await expect(root.locator('.aplayer-title')).toHaveText('Next 2', { timeout: 5000 });
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.5, undefined, {
+    timeout: 5000,
+  });
+  expect(nextRequests).toBe(1);
+});
