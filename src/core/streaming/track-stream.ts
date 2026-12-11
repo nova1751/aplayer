@@ -114,7 +114,6 @@ function extractAudioData(data: AudioData): Float32Array[] {
  */
 export class TrackStream {
   readonly url: string;
-  readonly trackId: number;
   private readonly targetSampleRate: number;
   private callbacks: TrackStreamCallbacks;
 
@@ -164,14 +163,12 @@ export class TrackStream {
 
   constructor(
     url: string,
-    trackId: number,
     targetSampleRate: number,
     mode: 'active' | 'preload',
     callbacks: TrackStreamCallbacks,
     foreground = mode === 'active',
   ) {
     this.url = url;
-    this.trackId = trackId;
     this.targetSampleRate = targetSampleRate;
     this.mode = mode;
     this.foreground = foreground;
@@ -288,7 +285,7 @@ export class TrackStream {
     );
     demuxer.resetForSeek(plan);
 
-    // Always start after the current turn so AlbumAudio can update trackId and
+    // Always start after the current turn so AlbumAudio can update workletId and
     // reset the worklet before an immediate EOF seek can invoke onEnd().
     queueMicrotask(() => {
       if (!this.aborted && gen === this.streamGen) void this.runStream(gen, plan);
@@ -737,6 +734,7 @@ export class TrackStream {
       }
       if (this.aborted || gen !== this.streamGen) return;
       this.callbacks.onFormat(fmt);
+      if (this.aborted || gen !== this.streamGen) return;
     }
 
     if (packets.length > 0) {
@@ -939,6 +937,7 @@ export class TrackStream {
       };
       this.callbacks.onFormat(this.format);
     }
+    if (this.aborted || gen !== this.streamGen) return;
 
     this.finished = true;
     this.closeDecoder();

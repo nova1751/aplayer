@@ -30,7 +30,7 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     this.alive = true;
     this.minTrackId = 0;
     this.droppedIds = new Set();
-    this.wasUnderrun = false;
+    this.underrunTrackId = 0;
     this.quantaSinceStatus = 0;
     // Hold output until the head track has this many frames queued (or is complete).
     this.bufferFrames = START_FRAMES;
@@ -79,14 +79,14 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         break;
       case 'pause':
         this.playing = false;
-        this.wasUnderrun = false;
+        this.underrunTrackId = 0;
         this.postStatus();
         break;
       case 'reset':
         this.tracks = [];
         this.minTrackId = msg.minTrackId || 0;
         this.droppedIds.clear();
-        this.wasUnderrun = false;
+        this.underrunTrackId = 0;
         this.quantaSinceStatus = 0;
         this.bufferFrames = START_FRAMES;
         break;
@@ -97,6 +97,9 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
             this.droppedIds.add(this.tracks[i].id);
           }
           this.tracks.length = idx + 1;
+        } else if (msg.dropId) {
+          const dropIdx = this.tracks.findIndex((t) => t.id === msg.dropId);
+          if (dropIdx >= 0) this.tracks.splice(dropIdx, 1);
         }
         if (msg.dropId) this.droppedIds.add(msg.dropId);
         break;
@@ -181,20 +184,24 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
       }
     }
 
-    if (underrun && !this.wasUnderrun) {
-      this.wasUnderrun = true;
+    if (underrun) {
       const active = this.tracks[0];
       // After a reset, report minTrackId before the first chunk arrives so the main
       // thread holds the clock and can hand off to native playback if the stream fails.
       const trackId = active ? active.id : this.bufferFrames > 0 ? this.minTrackId : 0;
-      this.port.postMessage({
-        type: 'underrun',
-        trackId,
-        playedFrames: active ? active.playedFrames : 0,
-        contextTime: currentTime,
-      });
-    } else if (!underrun && written > 0 && this.wasUnderrun) {
-      this.wasUnderrun = false;
+      if (trackId === 0) {
+        this.underrunTrackId = 0;
+      } else if (trackId !== this.underrunTrackId) {
+        this.underrunTrackId = trackId;
+        this.port.postMessage({
+          type: 'underrun',
+          trackId,
+          playedFrames: active ? active.playedFrames : 0,
+          contextTime: currentTime,
+        });
+      }
+    } else if (written > 0 && this.underrunTrackId !== 0) {
+      this.underrunTrackId = 0;
       this.postStatus();
       const active = this.tracks[0];
       this.port.postMessage({

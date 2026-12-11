@@ -66,6 +66,8 @@ class APlayer {
   private playRevision = 0;
   /** Playback stopped because the source failed, so the next track should start by itself. */
   private resumeOnSwitch = false;
+  /** The last media `pause` event was emitted by a native element reaching EOF. */
+  private endedPause = false;
   private customRequest: AbortController | null = null;
   private customReady: Promise<void> | null = null;
   private noticeTime?: number;
@@ -183,12 +185,14 @@ class APlayer {
 
   private bindEvents() {
     this.on('play', () => {
+      this.endedPause = false;
       if (this.paused) {
         this.setUIPlaying();
       }
     });
 
     this.on('pause', () => {
+      this.endedPause = this.audio.ended;
       if (!this.paused) {
         this.setUIPaused();
       }
@@ -257,8 +261,10 @@ class APlayer {
         this.pause();
         this.list.switch(this.nextIndex());
       } else {
+        const shouldPlay = !this.paused || this.endedPause;
+        this.endedPause = false;
+        if (shouldPlay && this.paused) this.resumeOnSwitch = true;
         this.list.switch(successor);
-        if (this.paused) this.play();
       }
     });
   }
@@ -529,6 +535,7 @@ class APlayer {
     this.resumeOnSwitch = false;
     this.setUIPaused();
     this.audio.pause();
+    this.endedPause = false;
   }
 
   switchVolumeIcon() {

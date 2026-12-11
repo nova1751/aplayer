@@ -915,3 +915,37 @@ test('seeking after the next track preloaded still plays the next track without 
   });
   expect(nextRequests).toBe(1);
 });
+
+test('native playback advances and continues playing the next track at EOF', async ({ page }) => {
+  const first = wav(0, Math.round(rate * 0.4));
+  const second = wav(0, rate * 2);
+  await page.route('**/native-eof/1.wav', (route) =>
+    route.fulfill({ body: first, contentType: 'audio/wav' }),
+  );
+  await page.route('**/native-eof/2.wav', (route) =>
+    route.fulfill({ body: second, contentType: 'audio/wav' }),
+  );
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      preload: 'none',
+      audio: [
+        { name: 'Native 1', url: '/native-eof/1.wav' },
+        { name: 'Native 2', url: '/native-eof/2.wav' },
+      ],
+    });
+    Object.assign(window, { player });
+  });
+
+  const root = page.locator('#player');
+  await root.locator('.aplayer-button').click();
+  await expect(root.locator('.aplayer-title')).toHaveText('Native 2', { timeout: 5000 });
+  await page.waitForFunction(
+    () => !window.player.paused && window.player.audio.currentTime > 0.1,
+    undefined,
+    { timeout: 5000 },
+  );
+});
