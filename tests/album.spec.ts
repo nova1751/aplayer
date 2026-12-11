@@ -695,7 +695,25 @@ test('a seek whose stream fails before filling the start buffer hands off native
     window.fetch = async (input, init) => {
       if (!String(input).endsWith('/native-fallback.wav')) return original(input, init);
       const range = new Headers(init?.headers).get('range');
-      if (!range) return original(input, init);
+      if (!range) {
+        // Deliver only the leading 0.5 s on the initial GET so seek(1.0) hits an uncached Range fetch.
+        const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
+        const head = 44 + Math.floor(0.5 * 88200);
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes.subarray(0, head));
+            },
+          }),
+          {
+            headers: {
+              'Content-Type': 'audio/wav',
+              'Accept-Ranges': 'bytes',
+              'Content-Length': String(bytes.length),
+            },
+          },
+        );
+      }
       if (rangeCalls++ > 0) throw new TypeError('offline');
       const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
       const start = Number(/bytes=(\d+)-/.exec(range)![1]);
@@ -948,4 +966,64 @@ test('native playback advances and continues playing the next track at EOF', asy
     undefined,
     { timeout: 5000 },
   );
+});
+
+test('a range-capable track caches raw bytes to fill buffered progress and seeks locally without extra fetches', async ({
+  page,
+}) => {
+  const longTrack = wav(0, rate * 10);
+  let trackRequests = 0;
+
+  await page.route('**/cached-seek/track-0.wav', (route) => {
+    trackRequests++;
+    return route.fulfill({
+      body: longTrack,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(longTrack.byteLength),
+      },
+    });
+  });
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      loop: 'none',
+      preload: 'none',
+      audio: [{ name: 'Cached 10s', url: '/cached-seek/track-0.wav' }],
+    });
+    Object.assign(window, { player });
+  });
+
+  const root = page.locator('#player');
+  await root.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  // The full compressed file finishes downloading in the background past the 6 s decode window.
+  await page.waitForFunction(
+    () => window.player.audio.buffered.length > 0 && window.player.audio.buffered.end(0) >= 9.9,
+    undefined,
+    { timeout: 5000 },
+  );
+  expect(trackRequests).toBe(1);
+
+  // Seek forward and backward inside the cached track — zero additional CDN requests.
+  await page.evaluate(() => window.player.seek(6));
+  await page.waitForFunction(() => window.player.audio.currentTime > 6.1, undefined, {
+    timeout: 5000,
+  });
+  await page.evaluate(() => window.player.seek(2));
+  await page.waitForFunction(
+    () => window.player.audio.currentTime > 2.1 && window.player.audio.currentTime < 4,
+    undefined,
+    { timeout: 5000 },
+  );
+  expect(trackRequests).toBe(1);
+  // Buffered bar stays at full duration across local seeks.
+  const bufferedEnd = await page.evaluate(() => window.player.audio.buffered.end(0));
+  expect(bufferedEnd).toBeGreaterThanOrEqual(9.9);
 });

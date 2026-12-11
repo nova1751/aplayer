@@ -47,18 +47,20 @@ const STREAM_STALL_MS = 12000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
 const HIGH_WATER_SECONDS = 6;
 const LOW_WATER_SECONDS = 2.5;
-const MAX_LOCAL_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_LOCAL_CACHE_BYTES = 24 * 1024 * 1024;
+/** Upper bound on unread raw bytes buffered ahead of the decoder when caching is disabled. */
+const MAX_UNCACHED_AHEAD_BYTES = 2 * 1024 * 1024;
+/** Minimum buffered seconds ahead of a seek target before using the short cached-seek cushion. */
+const CACHED_SEEK_MIN_AHEAD_SECONDS = 1.5;
 /** Consecutive reconnects without progress before a mid-track network failure is final. */
 const MAX_RESUMES = 3;
 const RESUME_DELAY = 400;
 
-/** Progress of one runStream() across reconnects. */
-interface ConnectionState {
-  readonly seekTarget: SeekTarget | null;
-  /** Absolute byte offset of the next byte the demuxer expects. */
+/** Progress of one download loop across reconnects. */
+interface DownloadState {
+  readonly startOffset: number;
+  /** Absolute byte offset of the next byte the downloader expects. */
   position: number;
-  /** Bytes collected before the container could be identified. */
-  sniffBuf: Uint8Array;
   /** Set when a failure came from the network rather than from decoding. */
   transportError?: unknown;
 }
@@ -112,6 +114,11 @@ function extractAudioData(data: AudioData): Float32Array[] {
  * wall-clock timeout on healthy downloads, and pauses reading via backpressure
  * when sufficient audio is buffered ahead.
  */
+export interface SeekResult {
+  readonly time: number;
+  readonly cached: boolean;
+}
+
 export class TrackStream {
   readonly url: string;
   private readonly targetSampleRate: number;
@@ -125,17 +132,23 @@ export class TrackStream {
   private failed = false;
   private started = false;
   private streamGen = 0;
+  private downloadGen = 0;
 
-  private controller?: AbortController;
+  private downloadController?: AbortController;
+  private decodeController?: AbortController;
   private container?: ContainerKind;
   /** Leading decoder output samples that precede sample 0 after every decoder reset. */
   private decoderDelay = 0;
+  private decoderConfigVerified = false;
   private demuxer: StreamDemuxer | null = null;
   private decoder: AudioDecoder | null = null;
   private resampler: StreamingResampler | null = null;
   private format: AudioFormat | null = null;
 
   private contentLength?: number;
+  private contentType = '';
+  /** Final CDN URL after an initial HTTP redirect, reused for Range requests to skip 302s. */
+  private resolvedUrl?: string;
   /**
    * Byte-range support: `undefined` until a response settles it. Many CDNs answer
    * Range requests without advertising `Accept-Ranges` on a plain GET, so an unknown
@@ -143,13 +156,19 @@ export class TrackStream {
    * to support it (which would re-download the file from byte 0 each time).
    */
   private acceptRanges?: boolean;
-  private localCache: Uint8Array[] | null = [];
-  private localCacheBytes = 0;
-  private localCacheComplete = false;
+  private cacheEnabled = true;
+  private cacheChunks: Uint8Array[] = [];
+  private cacheStartOffset = 0;
+  private cacheEndOffset = 0;
+  private cacheComplete = false;
+  private downloadError?: unknown;
+  private decodeOffset = 0;
 
   private prebuffer: Float32Array[][] = [];
   private prebufferedFrames = 0;
-  private wakeResolver: (() => void) | null = null;
+  private decodeWakeResolver: (() => void) | null = null;
+  private downloadWakeResolver: (() => void) | null = null;
+  private dataWakeResolver: (() => void) | null = null;
 
   private decodedSourceFrames = 0;
   private emittedOutputFrames = 0;
@@ -198,14 +217,25 @@ export class TrackStream {
   }
 
   get bufferedSeconds(): number {
-    if (!this.format) return 0;
-    return this.decodedSourceFrames / this.format.sampleRate;
+    const decoded = this.format ? this.decodedSourceFrames / this.format.sampleRate : 0;
+    return Math.max(decoded, this.downloadedSeconds());
+  }
+
+  private downloadedSeconds(): number {
+    const fmt = this.format;
+    if (!fmt?.duration || fmt.duration <= 0) return 0;
+    if (this.cacheEnabled && this.cacheComplete) return fmt.duration;
+    if (this.cacheEnabled && this.contentLength && this.contentLength > 0) {
+      return Math.min(fmt.duration, (this.cacheEndOffset / this.contentLength) * fmt.duration);
+    }
+    return 0;
   }
 
   start(): void {
     if (this.started || this.aborted) return;
     this.started = true;
-    void this.runStream(++this.streamGen, null);
+    void this.runDownload(++this.downloadGen, 0);
+    void this.runDecode(++this.streamGen, null);
   }
 
   setCallbacks(callbacks: TrackStreamCallbacks): void {
@@ -245,20 +275,48 @@ export class TrackStream {
     if (!paused) this.wake();
   }
 
-  /** Wake backpressure wait (called when the worklet drains below low-water mark). */
+  /** Wake backpressure waits (called when the worklet drains below low-water mark). */
   wake(): void {
-    if (this.wakeResolver) {
-      const resolve = this.wakeResolver;
-      this.wakeResolver = null;
+    this.wakeDecode();
+    this.wakeDownload();
+  }
+
+  private wakeDecode(): void {
+    if (this.decodeWakeResolver) {
+      const resolve = this.decodeWakeResolver;
+      this.decodeWakeResolver = null;
       resolve();
     }
   }
 
+  private wakeDownload(): void {
+    if (this.downloadWakeResolver) {
+      const resolve = this.downloadWakeResolver;
+      this.downloadWakeResolver = null;
+      resolve();
+    }
+  }
+
+  private wakeData(): void {
+    if (this.dataWakeResolver) {
+      const resolve = this.dataWakeResolver;
+      this.dataWakeResolver = null;
+      resolve();
+    }
+  }
+
+  private wakeAll(): void {
+    this.wakeDecode();
+    this.wakeDownload();
+    this.wakeData();
+  }
+
   /**
-   * Seek to a target time in seconds. Uses HTTP Range when supported, or
-   * replays from local raw cache when the server does not support Range.
+   * Seek to a target time in seconds. Replays instantly from the in-memory raw byte
+   * cache whenever possible, or issues an HTTP Range request when jumping past the
+   * downloaded prefix.
    */
-  seek(targetSeconds: number): number | null {
+  seek(targetSeconds: number): SeekResult | null {
     const fmt = this.format;
     const demuxer = this.demuxer;
     if (!fmt || !demuxer || this.aborted) return null;
@@ -266,7 +324,7 @@ export class TrackStream {
     if (!plan) return null;
 
     const gen = ++this.streamGen;
-    this.abortTransportOnly();
+    this.abortDecodeController();
     this.closeDecoder();
     this.resampler?.reset();
     this.prebuffer = [];
@@ -285,32 +343,88 @@ export class TrackStream {
     );
     demuxer.resetForSeek(plan);
 
+    const isEof = this.contentLength !== undefined && plan.byteOffset >= this.contentLength;
+    const canUsePrefix =
+      !isEof &&
+      this.cacheEnabled &&
+      plan.byteOffset >= this.cacheStartOffset &&
+      (plan.byteOffset < this.cacheEndOffset ||
+        this.cacheComplete ||
+        (this.acceptRanges === false && this.cacheStartOffset === 0));
+    const aheadBytes = Math.max(0, this.cacheEndOffset - plan.byteOffset);
+    const overshootSeconds = Math.max(0, (plan.targetSample - plan.streamSample) / fmt.sampleRate);
+    const minAheadBytes =
+      this.contentLength && fmt.duration && fmt.duration > 0
+        ? (this.contentLength / fmt.duration) * (overshootSeconds + CACHED_SEEK_MIN_AHEAD_SECONDS)
+        : Number.POSITIVE_INFINITY;
+    const cached = isEof || (canUsePrefix && (this.cacheComplete || aheadBytes >= minAheadBytes));
+
+    if (!isEof && !canUsePrefix) {
+      this.stopDownload();
+      // Keep caching enabled for files within the budget so subsequent seeks in the new
+      // region hit memory instead of issuing repeated Range requests.
+      this.cacheEnabled =
+        this.contentLength === undefined || this.contentLength <= MAX_LOCAL_CACHE_BYTES;
+      this.cacheChunks = [];
+      this.cacheStartOffset = plan.byteOffset;
+      this.cacheEndOffset = plan.byteOffset;
+      this.cacheComplete = false;
+      this.downloadError = undefined;
+    }
+
+    this.decodeOffset = plan.byteOffset;
+    this.wakeAll();
+
     // Always start after the current turn so AlbumAudio can update workletId and
     // reset the worklet before an immediate EOF seek can invoke onEnd().
     queueMicrotask(() => {
-      if (!this.aborted && gen === this.streamGen) void this.runStream(gen, plan);
+      if (this.aborted || gen !== this.streamGen) return;
+      if (!isEof) {
+        if (!canUsePrefix) {
+          void this.runDownload(++this.downloadGen, plan.byteOffset);
+        } else if (this.downloadError !== undefined && !this.cacheComplete) {
+          this.downloadError = undefined;
+          void this.runDownload(++this.downloadGen, this.cacheEndOffset);
+        }
+      }
+      void this.runDecode(gen, plan);
     });
-    return actualStartSample / fmt.sampleRate;
+    return { time: actualStartSample / fmt.sampleRate, cached };
   }
 
   abort(): void {
     if (this.aborted) return;
     this.aborted = true;
     ++this.streamGen;
-    this.abortTransportOnly();
+    this.stopDownload();
+    this.abortDecodeController();
     this.closeDecoder();
     this.prebuffer = [];
     this.prebufferedFrames = 0;
-    this.localCache = null;
-    this.wake();
+    this.cacheEnabled = false;
+    this.cacheChunks = [];
+    this.cacheStartOffset = 0;
+    this.cacheEndOffset = 0;
+    this.wakeAll();
   }
 
-  private abortTransportOnly(): void {
-    if (this.controller) {
-      this.controller.abort();
-      this.controller = undefined;
+  private stopDownload(): void {
+    ++this.downloadGen;
+    if (this.downloadController) {
+      this.downloadController.abort();
+      this.downloadController = undefined;
     }
-    this.wake();
+    this.wakeDownload();
+    this.wakeData();
+  }
+
+  private abortDecodeController(): void {
+    if (this.decodeController) {
+      this.decodeController.abort();
+      this.decodeController = undefined;
+    }
+    this.wakeDecode();
+    this.wakeData();
   }
 
   private closeDecoder(): void {
@@ -324,7 +438,7 @@ export class TrackStream {
     }
   }
 
-  private needsBackpressure(): boolean {
+  private needsDecodeBackpressure(): boolean {
     if (this.aborted) return false;
     if (this.mode === 'preload') {
       return this.prebufferedFrames >= Math.ceil(PRELOAD_BUFFER_SECONDS * this.targetSampleRate);
@@ -334,11 +448,69 @@ export class TrackStream {
     return queued >= Math.ceil(HIGH_WATER_SECONDS * this.targetSampleRate);
   }
 
-  private async waitBackpressure(gen: number): Promise<void> {
-    while (!this.aborted && gen === this.streamGen && this.needsBackpressure()) {
+  private needsDownloadBackpressure(): boolean {
+    if (this.aborted) return false;
+    if (this.mode === 'preload') {
+      return this.prebufferedFrames >= Math.ceil(PRELOAD_BUFFER_SECONDS * this.targetSampleRate);
+    }
+    if (this.pausedByUser && this.hasProducedAudio) return true;
+    // Small/medium files download freely into the local byte cache so the progress bar
+    // fills smoothly and subsequent seeks hit RAM with zero CDN round-trips.
+    if (this.cacheEnabled) return false;
+    const unreadBytes = this.cacheEndOffset - this.decodeOffset;
+    if (unreadBytes >= MAX_UNCACHED_AHEAD_BYTES) return true;
+    const queued = this.callbacks.getQueuedFrames();
+    return queued >= Math.ceil(HIGH_WATER_SECONDS * this.targetSampleRate) && unreadBytes > 0;
+  }
+
+  private async waitDecodeBackpressure(gen: number): Promise<void> {
+    while (!this.aborted && gen === this.streamGen && this.needsDecodeBackpressure()) {
       await new Promise<void>((resolve) => {
-        this.wakeResolver = resolve;
+        this.decodeWakeResolver = resolve;
       });
+    }
+  }
+
+  private async waitDownloadBackpressure(dGen: number): Promise<void> {
+    while (!this.aborted && dGen === this.downloadGen && this.needsDownloadBackpressure()) {
+      await new Promise<void>((resolve) => {
+        this.downloadWakeResolver = resolve;
+      });
+    }
+  }
+
+  private async waitForData(gen: number, offset: number): Promise<void> {
+    while (
+      !this.aborted &&
+      gen === this.streamGen &&
+      offset >= this.cacheEndOffset &&
+      !this.cacheComplete &&
+      this.downloadError === undefined
+    ) {
+      await new Promise<void>((resolve) => {
+        this.dataWakeResolver = resolve;
+      });
+    }
+  }
+
+  private appendCacheChunk(chunk: Uint8Array): void {
+    this.cacheChunks.push(chunk.slice());
+    this.cacheEndOffset += chunk.byteLength;
+    if (this.cacheEnabled && this.cacheEndOffset - this.cacheStartOffset > MAX_LOCAL_CACHE_BYTES) {
+      this.cacheEnabled = false;
+      this.evictConsumedChunks();
+    }
+  }
+
+  private evictConsumedChunks(): void {
+    if (this.cacheEnabled) return;
+    while (
+      this.cacheChunks.length > 0 &&
+      this.cacheStartOffset + this.cacheChunks[0].byteLength <= this.decodeOffset
+    ) {
+      const dropped = this.cacheChunks.shift();
+      if (!dropped) break;
+      this.cacheStartOffset += dropped.byteLength;
     }
   }
 
@@ -354,12 +526,14 @@ export class TrackStream {
   }
 
   private async fetchWithStallTimeout(
+    url: string,
     init: RequestInit,
     controller: AbortController,
     timeoutMs: number,
   ): Promise<Response> {
     let timer: number | undefined;
     let timedOut = false;
+    let settled = false;
     const stallController = new AbortController();
     const onAbort = () => stallController.abort(controller.signal.reason);
     controller.signal.addEventListener('abort', onAbort, { once: true });
@@ -371,16 +545,125 @@ export class TrackStream {
     }, timeoutMs);
 
     try {
-      const response = await fetch(this.url, { ...init, signal: stallController.signal });
+      const response = await fetch(url, { ...init, signal: stallController.signal });
       if (!response.ok) throw new AudioHttpError(response.status);
+      settled = true;
       return response;
     } catch (error) {
       if (timedOut) throw new StreamStallError('Audio header stall');
       throw error;
     } finally {
       clearTimeout(timer);
-      controller.signal.removeEventListener('abort', onAbort);
+      if (!settled) controller.signal.removeEventListener('abort', onAbort);
     }
+  }
+
+  private async fetchWithFallback(
+    init: RequestInit,
+    controller: AbortController,
+    timeoutMs: number,
+    useResolved: boolean,
+  ): Promise<Response> {
+    if (useResolved && this.resolvedUrl) {
+      try {
+        return await this.fetchWithStallTimeout(this.resolvedUrl, init, controller, timeoutMs);
+      } catch (error) {
+        if (
+          this.aborted ||
+          controller.signal.aborted ||
+          !(
+            error instanceof TypeError ||
+            (error instanceof AudioHttpError &&
+              (error.status === 401 ||
+                error.status === 403 ||
+                error.status === 404 ||
+                error.status === 410))
+          )
+        ) {
+          throw error;
+        }
+        // Signed CDN URL expired or blocked cross-origin Range; fall back to the original URL.
+        this.resolvedUrl = undefined;
+      }
+    }
+    const response = await this.fetchWithStallTimeout(this.url, init, controller, timeoutMs);
+    if (response.url && /^https?:/i.test(response.url) && response.url !== this.url) {
+      this.resolvedUrl = response.url;
+    }
+    return response;
+  }
+
+  private async readResponseBytesWithStallTimeout(
+    response: Response,
+    controller: AbortController,
+    timeoutMs: number,
+  ): Promise<Uint8Array> {
+    if (!response.body?.getReader) {
+      let timer: number | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        return new Uint8Array(
+          await Promise.race([
+            response.arrayBuffer(),
+            new Promise<never>((_, reject) => {
+              timer = window.setTimeout(() => {
+                const err = new StreamStallError('Audio stream stalled');
+                controller.abort(err);
+                reject(err);
+              }, timeoutMs);
+              onAbort = () =>
+                reject(controller.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+              if (controller.signal.aborted) {
+                onAbort();
+              } else {
+                controller.signal.addEventListener('abort', onAbort, { once: true });
+              }
+            }),
+          ]),
+        );
+      } finally {
+        clearTimeout(timer);
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+      }
+    }
+
+    const reader = response.body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    if (controller.signal.aborted) onAbort();
+
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        const { done, value } = await this.readChunkWithStallTimeout(reader, timeoutMs);
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          parts.push(value);
+          total += value.byteLength;
+        }
+      }
+    } catch (error) {
+      if (error instanceof StreamStallError && !controller.signal.aborted) {
+        controller.abort(error);
+      }
+      throw error;
+    } finally {
+      controller.signal.removeEventListener('abort', onAbort);
+      void reader.cancel().catch(() => {});
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
   }
 
   private async readChunkWithStallTimeout(
@@ -400,47 +683,36 @@ export class TrackStream {
     }
   }
 
-  private async runStream(gen: number, seekTarget: SeekTarget | null): Promise<void> {
+  private async runDownload(dGen: number, startOffset: number): Promise<void> {
+    const state: DownloadState = {
+      startOffset,
+      position: startOffset,
+    };
+    let resumes = 0;
     try {
-      // Fast path: seeking within an already-cached non-Range response requires zero network calls.
-      if (seekTarget && this.localCache && this.localCacheComplete && this.acceptRanges !== true) {
-        await this.replayFromLocalCache(gen, seekTarget);
-        return;
-      }
-      const startOffset = seekTarget?.byteOffset ?? 0;
-      if (seekTarget && this.contentLength !== undefined && startOffset >= this.contentLength) {
-        // Seeking to or past exact EOF: finish cleanly without triggering HTTP 416.
-        await this.finishStream(gen);
-        return;
-      }
-      if (seekTarget && this.format && this.format.codec !== 'pcm') {
-        await this.configureDecoder(this.format, gen);
-      }
-
-      const state: ConnectionState = {
-        seekTarget,
-        position: startOffset,
-        sniffBuf: new Uint8Array(0),
-      };
-      let resumes = 0;
       for (;;) {
         const before = state.position;
         try {
-          await this.readConnection(gen, state);
+          await this.readConnection(dGen, state);
+          if (!this.aborted && dGen === this.downloadGen) {
+            this.cacheComplete = true;
+            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+            this.wakeData();
+          }
           return;
         } catch (error) {
-          if (this.aborted || gen !== this.streamGen) return;
+          if (this.aborted || dGen !== this.downloadGen) return;
           if (
             error instanceof AudioHttpError &&
             error.status === 416 &&
             state.position > startOffset
           ) {
             // Nothing left past the resume offset: the server overstated the length.
-            await this.finishStream(gen);
+            this.cacheComplete = true;
+            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+            this.wakeData();
             return;
           }
-          // Only transport failures after bytes already arrived are resumed here: the
-          // decoder state is intact, so the stream continues from the exact byte it lost.
           if (state.position > before) resumes = 0;
           const resumable =
             error === state.transportError &&
@@ -449,17 +721,15 @@ export class TrackStream {
             resumes < MAX_RESUMES;
           if (!resumable) throw error;
           await this.delay(RESUME_DELAY * 2 ** resumes++);
-          // Reconnect only once audio is needed again (a long pause stays offline).
-          await this.waitBackpressure(gen);
-          if (this.aborted || gen !== this.streamGen) return;
+          // Reconnect only once audio or cache growth is needed (a long pause stays offline).
+          await this.waitDownloadBackpressure(dGen);
+          if (this.aborted || dGen !== this.downloadGen) return;
         }
       }
     } catch (error) {
-      if (this.aborted || gen !== this.streamGen) return;
-      this.failed = true;
-      this.closeDecoder();
-      this.readyReject(error);
-      this.callbacks.onError(error);
+      if (this.aborted || dGen !== this.downloadGen) return;
+      this.downloadError = error;
+      this.wakeData();
     }
   }
 
@@ -468,12 +738,12 @@ export class TrackStream {
   }
 
   /**
-   * Read one HTTP response, starting at `state.position`, into the pipeline.
+   * Read one HTTP response, starting at `state.position`, into the byte cache.
    * Throws on failure; `state.transportError` marks network-side failures.
    */
-  private async readConnection(gen: number, state: ConnectionState): Promise<void> {
+  private async readConnection(dGen: number, state: DownloadState): Promise<void> {
     const controller = new AbortController();
-    this.controller = controller;
+    this.downloadController = controller;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const transport = <T>(promise: Promise<T>): Promise<T> =>
       promise.catch((error: unknown) => {
@@ -482,9 +752,8 @@ export class TrackStream {
       });
 
     try {
-      const { seekTarget } = state;
       const headers: Record<string, string> = {};
-      const resuming = state.position > (seekTarget?.byteOffset ?? 0);
+      const resuming = state.position > state.startOffset;
       let ranged = state.position > 0 && this.acceptRanges !== false;
       if (ranged) headers.Range = `bytes=${state.position}-`;
 
@@ -492,7 +761,7 @@ export class TrackStream {
       let response: Response;
       try {
         response = await transport(
-          this.fetchWithStallTimeout({ headers }, controller, headerTimeout),
+          this.fetchWithFallback({ headers }, controller, headerTimeout, ranged),
         );
       } catch (error) {
         // Probing an unknown server: an engine that still preflights cross-origin Range
@@ -502,7 +771,7 @@ export class TrackStream {
           this.acceptRanges !== undefined ||
           !(error instanceof TypeError) ||
           this.aborted ||
-          gen !== this.streamGen
+          dGen !== this.downloadGen
         ) {
           throw error;
         }
@@ -510,23 +779,22 @@ export class TrackStream {
         delete headers.Range;
         state.transportError = undefined;
         response = await transport(
-          this.fetchWithStallTimeout({ headers }, controller, headerTimeout),
+          this.fetchWithFallback({ headers }, controller, headerTimeout, false),
         );
         // Only a plain request succeeding where the ranged one failed proves Range is
         // the problem (a real outage fails both and leaves support unknown).
         this.acceptRanges = false;
       }
-      if (this.aborted || gen !== this.streamGen) {
+      if (this.aborted || dGen !== this.downloadGen) {
         void response.body?.cancel().catch(() => {});
         return;
       }
 
       const contentType = response.headers.get('content-type') ?? '';
+      if (contentType && !this.contentType) this.contentType = contentType;
       const acceptRangesHeader = (response.headers.get('accept-ranges') ?? '').toLowerCase();
       if (response.status === 206 || acceptRangesHeader.includes('bytes')) {
         this.acceptRanges = true;
-        // Server supports Range: no need to hold raw bytes in memory for seeking.
-        this.localCache = null;
       } else if (ranged || acceptRangesHeader === 'none') {
         // A full 200 to a Range request: the server ignores ranges.
         this.acceptRanges = false;
@@ -539,55 +807,49 @@ export class TrackStream {
         );
         bodyStart = range ? Number(range[1]) : ranged ? state.position : 0;
         if (range && range[2] !== '*') this.contentLength = Number(range[2]);
-      } else if (!seekTarget && !resuming) {
+      } else if (state.startOffset === 0 && !resuming) {
         const cl = Number(response.headers.get('content-length'));
         if (Number.isFinite(cl) && cl > 0) this.contentLength = cl;
+      }
+      if (this.contentLength !== undefined && this.contentLength > MAX_LOCAL_CACHE_BYTES) {
+        this.cacheEnabled = false;
+        this.evictConsumedChunks();
       }
       if (bodyStart > state.position) {
         throw new UnsupportedStreamError('Server returned a range past the requested offset');
       }
       // A 200 (or an earlier range) repeats bytes the pipeline already has: skip them.
       let skip = state.position - bodyStart;
-      const caching = !seekTarget && !!this.localCache;
 
       if (!response.body?.getReader) {
-        const all = new Uint8Array(await transport(response.arrayBuffer()));
-        if (this.aborted || gen !== this.streamGen) return;
+        const stallMs = this.hasProducedAudio ? STREAM_STALL_MS : STARTUP_STALL_MS;
+        const all = await transport(
+          this.readResponseBytesWithStallTimeout(response, controller, stallMs),
+        );
+        if (this.aborted || dGen !== this.downloadGen) return;
         const slice = skip > 0 ? all.subarray(skip) : all;
         state.position += slice.byteLength;
-        if (caching && this.localCache) {
-          if (this.localCacheBytes + slice.byteLength <= MAX_LOCAL_CACHE_BYTES) {
-            this.localCache.push(slice.slice());
-            this.localCacheBytes += slice.byteLength;
-            this.localCacheComplete = true;
-          } else {
-            this.localCache = null;
-          }
+        if (slice.byteLength > 0) {
+          this.appendCacheChunk(slice);
+          this.wakeData();
         }
-        await this.feed(slice, contentType, gen, controller, state);
-        await this.finishStream(gen);
         return;
       }
 
       reader = response.body.getReader();
-      while (!this.aborted && gen === this.streamGen) {
-        await this.waitBackpressure(gen);
-        if (this.aborted || gen !== this.streamGen) break;
+      while (!this.aborted && dGen === this.downloadGen) {
+        await this.waitDownloadBackpressure(dGen);
+        if (this.aborted || dGen !== this.downloadGen) break;
 
         const stallMs = this.hasProducedAudio ? STREAM_STALL_MS : STARTUP_STALL_MS;
         const { done, value } = await transport(this.readChunkWithStallTimeout(reader, stallMs));
-        if (this.aborted || gen !== this.streamGen) break;
+        if (this.aborted || dGen !== this.downloadGen) break;
         if (done) {
           if (this.contentLength !== undefined && state.position < this.contentLength) {
             // The connection closed early (e.g. an idle connection dropped during pause).
             state.transportError = new StreamStallError('Audio stream ended early');
             throw state.transportError;
           }
-          if (!this.demuxer && state.sniffBuf.byteLength > 0) {
-            throw new UnsupportedStreamError('Truncated audio header');
-          }
-          if (caching && this.localCache) this.localCacheComplete = true;
-          await this.finishStream(gen);
           return;
         }
 
@@ -602,17 +864,9 @@ export class TrackStream {
           skip = 0;
         }
         state.position += chunk.byteLength;
-
-        if (caching && this.localCache) {
-          if (this.localCacheBytes + chunk.byteLength <= MAX_LOCAL_CACHE_BYTES) {
-            this.localCache.push(chunk.slice());
-            this.localCacheBytes += chunk.byteLength;
-          } else {
-            this.localCache = null;
-          }
-        }
-
-        await this.feed(chunk, contentType, gen, controller, state);
+        this.appendCacheChunk(chunk);
+        this.wakeData();
+        if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
       }
     } finally {
       if (reader) {
@@ -622,53 +876,102 @@ export class TrackStream {
           /* Reader already closed. */
         }
       }
-      if (this.controller === controller) this.controller = undefined;
+      if (this.downloadController === controller) this.downloadController = undefined;
     }
   }
 
-  /** Sniff the container on the first bytes, then hand bytes to the demuxer. */
-  private async feed(
-    bytes: Uint8Array,
-    contentType: string,
-    gen: number,
-    controller: AbortController,
-    state: ConnectionState,
-  ): Promise<void> {
-    let chunk = bytes;
-    if (!this.demuxer) {
-      state.sniffBuf = concatBytes(state.sniffBuf, chunk);
-      const kind = detectContainer(state.sniffBuf, contentType, this.url);
-      if (kind === null) return;
-      if (kind === 'unknown') {
-        throw new UnsupportedStreamError('Unsupported audio container for streaming');
+  private async runDecode(gen: number, seekTarget: SeekTarget | null): Promise<void> {
+    const controller = new AbortController();
+    this.decodeController = controller;
+    try {
+      const startOffset = seekTarget?.byteOffset ?? 0;
+      if (seekTarget && this.contentLength !== undefined && startOffset >= this.contentLength) {
+        // Seeking to or past exact EOF: finish cleanly without triggering HTTP 416.
+        await this.finishStream(gen);
+        return;
       }
-      this.container = kind;
-      this.demuxer = createDemuxer(kind, this.contentLength);
-      chunk = state.sniffBuf;
-      state.sniffBuf = new Uint8Array(0);
-    }
-    await this.handleBytes(chunk, contentType, gen, controller);
-  }
+      if (seekTarget && this.format && this.format.codec !== 'pcm') {
+        await this.configureDecoder(this.format, gen);
+      }
 
-  private async replayFromLocalCache(gen: number, seekTarget: SeekTarget): Promise<void> {
-    if (!this.localCache || !this.format || !this.demuxer) return;
-    if (this.format.codec !== 'pcm') {
-      await this.configureDecoder(this.format, gen);
-    }
-    let skip = seekTarget.byteOffset;
-    for (const part of this.localCache) {
-      if (this.aborted || gen !== this.streamGen) return;
-      await this.waitBackpressure(gen);
-      if (this.aborted || gen !== this.streamGen) return;
-      if (skip >= part.byteLength) {
-        skip -= part.byteLength;
-        continue;
+      let readPos = startOffset;
+      this.decodeOffset = readPos;
+      let sniffBuf: Uint8Array = new Uint8Array(0);
+      let cacheIdx = 0;
+      let cacheBase = this.cacheStartOffset;
+
+      while (!this.aborted && !this.failed && gen === this.streamGen) {
+        await this.waitDecodeBackpressure(gen);
+        if (this.aborted || this.failed || gen !== this.streamGen) return;
+
+        if (readPos >= this.cacheEndOffset) {
+          if (this.downloadError !== undefined) throw this.downloadError;
+          if (this.cacheComplete) {
+            if (!this.demuxer && sniffBuf.byteLength > 0) {
+              throw new UnsupportedStreamError('Truncated audio header');
+            }
+            await this.finishStream(gen);
+            return;
+          }
+          await this.waitForData(gen, readPos);
+          continue;
+        }
+
+        if (this.cacheStartOffset > cacheBase) {
+          cacheIdx = 0;
+          cacheBase = this.cacheStartOffset;
+        }
+        while (
+          cacheIdx < this.cacheChunks.length &&
+          cacheBase + this.cacheChunks[cacheIdx].byteLength <= readPos
+        ) {
+          cacheBase += this.cacheChunks[cacheIdx].byteLength;
+          cacheIdx++;
+        }
+        if (cacheIdx >= this.cacheChunks.length) {
+          await this.waitForData(gen, readPos);
+          continue;
+        }
+
+        const part = this.cacheChunks[cacheIdx];
+        const inner = readPos - cacheBase;
+        const slice = inner > 0 ? part.subarray(inner) : part;
+        readPos += slice.byteLength;
+        this.decodeOffset = readPos;
+        if (!this.cacheEnabled) {
+          this.evictConsumedChunks();
+          this.wakeDownload();
+        }
+
+        let chunk = slice;
+        if (!this.demuxer) {
+          sniffBuf = concatBytes(sniffBuf, chunk);
+          const kind = detectContainer(sniffBuf, this.contentType, this.url);
+          if (kind === null) continue;
+          if (kind === 'unknown') {
+            throw new UnsupportedStreamError('Unsupported audio container for streaming');
+          }
+          this.container = kind;
+          this.demuxer = createDemuxer(kind, this.contentLength);
+          chunk = sniffBuf;
+          sniffBuf = new Uint8Array(0);
+        }
+        await this.handleBytes(chunk, this.contentType, gen, controller);
       }
-      const slice = skip > 0 ? part.subarray(skip) : part;
-      skip = 0;
-      await this.handleBytes(slice, '', gen);
+    } catch (error) {
+      if (this.aborted || gen !== this.streamGen) return;
+      this.failed = true;
+      this.stopDownload();
+      this.closeDecoder();
+      this.cacheEnabled = false;
+      this.cacheChunks = [];
+      this.cacheStartOffset = 0;
+      this.cacheEndOffset = 0;
+      this.readyReject(error);
+      this.callbacks.onError(error);
+    } finally {
+      if (this.decodeController === controller) this.decodeController = undefined;
     }
-    await this.finishStream(gen);
   }
 
   private async handleBytes(
@@ -694,10 +997,12 @@ export class TrackStream {
         throw new UnsupportedStreamError('MP4 moov at end without Range support');
       }
       const moovOffset = this.demuxer.pendingMoovOffset;
-      const moovResp = await this.fetchWithStallTimeout(
+      const moovController = controller ?? new AbortController();
+      const moovResp = await this.fetchWithFallback(
         { headers: { Range: `bytes=${moovOffset}-` } },
-        controller ?? new AbortController(),
+        moovController,
         STARTUP_STALL_MS,
+        true,
       );
       if (this.aborted || gen !== this.streamGen) {
         void moovResp.body?.cancel().catch(() => {});
@@ -709,7 +1014,12 @@ export class TrackStream {
         throw new UnsupportedStreamError('MP4 moov at end without Range support');
       }
       this.acceptRanges = true;
-      const moovBytes = new Uint8Array(await moovResp.arrayBuffer());
+      const moovBytes = await this.readResponseBytesWithStallTimeout(
+        moovResp,
+        moovController,
+        STARTUP_STALL_MS,
+      );
+      if (this.aborted || gen !== this.streamGen) return;
       packets = this.demuxer.supplyMoov(moovBytes);
     }
 
@@ -752,10 +1062,13 @@ export class TrackStream {
       numberOfChannels: fmt.channels,
       ...(fmt.description ? { description: fmt.description } : {}),
     };
-    const support = await AudioDecoder.isConfigSupported(config);
-    if (this.aborted || gen !== this.streamGen) return;
-    if (!support.supported) {
-      throw new UnsupportedStreamError(`Unsupported WebCodecs codec: ${fmt.webCodecsCodec}`);
+    if (!this.decoderConfigVerified) {
+      const support = await AudioDecoder.isConfigSupported(config);
+      if (this.aborted || gen !== this.streamGen) return;
+      if (!support.supported) {
+        throw new UnsupportedStreamError(`Unsupported WebCodecs codec: ${fmt.webCodecsCodec}`);
+      }
+      this.decoderConfigVerified = true;
     }
 
     this.closeDecoder();
@@ -772,8 +1085,15 @@ export class TrackStream {
       },
       error: (err) => {
         decodeError = err;
-        if (!this.aborted && gen === this.streamGen) {
+        if (!this.aborted && !this.failed && gen === this.streamGen) {
           this.failed = true;
+          ++this.streamGen;
+          this.stopDownload();
+          this.closeDecoder();
+          this.cacheEnabled = false;
+          this.cacheChunks = [];
+          this.cacheStartOffset = 0;
+          this.cacheEndOffset = 0;
           this.readyReject(err);
           this.callbacks.onError(err);
         }
@@ -882,21 +1202,22 @@ export class TrackStream {
       this.callbacks.onPcm(outChannels, outFrames);
     }
 
-    this.callbacks.onProgress(this.decodedSourceFrames / fmt.sampleRate);
+    this.callbacks.onProgress(this.bufferedSeconds);
   }
 
   private async finishStream(gen: number): Promise<void> {
-    if (this.aborted || gen !== this.streamGen) return;
+    if (this.aborted || this.failed || gen !== this.streamGen) return;
     if (this.demuxer) {
       const tailPackets = this.demuxer.flush();
       if (tailPackets.length > 0) {
         await this.decodePackets(tailPackets, gen);
       }
     }
+    if (this.aborted || this.failed || gen !== this.streamGen) return;
     if (this.decoder && this.decoder.state === 'configured') {
       await this.decoder.flush();
     }
-    if (this.aborted || gen !== this.streamGen) return;
+    if (this.aborted || this.failed || gen !== this.streamGen) return;
 
     // Discard held `trimEnd` padding frames cleanly at EOF.
     this.trimEndWindow = [];
@@ -937,7 +1258,7 @@ export class TrackStream {
       };
       this.callbacks.onFormat(this.format);
     }
-    if (this.aborted || gen !== this.streamGen) return;
+    if (this.aborted || this.failed || gen !== this.streamGen) return;
 
     this.finished = true;
     this.closeDecoder();

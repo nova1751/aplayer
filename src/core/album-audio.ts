@@ -5,7 +5,11 @@ import {
   TrackStream,
   UnsupportedStreamError,
 } from './streaming/track-stream';
-import { STREAM_WORKLET_CODE, STREAM_WORKLET_NAME } from './streaming/worklet-code';
+import {
+  CACHED_SEEK_BUFFER_SECONDS,
+  STREAM_WORKLET_CODE,
+  STREAM_WORKLET_NAME,
+} from './streaming/worklet-code';
 
 type StreamTrack = {
   /** Monotonic worklet queue generation; set only while this track is registered in the worklet. */
@@ -127,10 +131,14 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     };
   }
 
-  private resetWorklet(track?: StreamTrack) {
+  private resetWorklet(track?: StreamTrack, bufferFrames?: number) {
     const minTrackId = this.nextTrackId++;
     if (track) track.workletId = minTrackId;
-    this.postWorklet({ type: 'reset', minTrackId });
+    this.postWorklet(
+      bufferFrames !== undefined
+        ? { type: 'reset', minTrackId, bufferFrames }
+        : { type: 'reset', minTrackId },
+    );
   }
 
   private releaseTrack(t?: StreamTrack) {
@@ -280,21 +288,26 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.next = undefined;
       }
 
-      t.baseTime = landed;
-      t.bufferedSeconds = t.baseTime;
+      t.baseTime = landed.time;
+      t.bufferedSeconds = Math.max(t.baseTime, t.stream.bufferedSeconds);
       t.statusCtxTime = this.ctx?.currentTime ?? 0;
+
+      const startFrames =
+        landed.cached && this.ctx
+          ? Math.ceil(CACHED_SEEK_BUFFER_SECONDS * this.ctx.sampleRate)
+          : undefined;
 
       if (this.playing && this.worklet) {
         // Allocate a fresh worklet generation so any in-flight chunks from before the seek are ignored.
         // The stream only pushes after an await, so assigning the id now is race-free.
-        this.resetWorklet(t);
+        this.resetWorklet(t, startFrames);
         t.stream.setCallbacks(this.makeActiveCallbacks(t));
         t.stream.activate();
         t.stream.setPaused(false);
         this.postWorklet({ type: 'play' });
         this.refreshNext();
       } else if (!this.playing) {
-        this.resetWorklet(t.workletId !== undefined ? t : undefined);
+        this.resetWorklet(t.workletId !== undefined ? t : undefined, startFrames);
         t.stream.setPaused(true);
       }
     } else if (t.workletId === undefined) {
@@ -536,7 +549,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.emit('progress');
       },
       onEnd: () => {
-        if (this.current !== t || t.workletId === undefined) return;
+        if (this.current !== t || t.workletId === undefined || t.streamFailed) return;
         t.endedInWorklet = true;
         this.postWorklet({ type: 'endTrack', trackId: t.workletId });
         this.attachNextToWorklet();
@@ -567,7 +580,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         next.bufferedSeconds = Math.max(next.bufferedSeconds, bufferedSeconds);
       },
       onEnd: () => {
-        if (this.next !== next || next.workletId === undefined) return;
+        if (this.next !== next || next.workletId === undefined || next.streamFailed) return;
         next.endedInWorklet = true;
         this.postWorklet({ type: 'endTrack', trackId: next.workletId });
       },
@@ -703,8 +716,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       if (t.pendingSeek !== undefined && t.workletId === undefined) {
         // A seek requested before the format was known: start from there.
         const landed = t.stream.seek(t.pendingSeek);
-        t.baseTime = landed ?? 0;
-        t.bufferedSeconds = t.baseTime;
+        t.baseTime = landed?.time ?? 0;
+        t.bufferedSeconds = Math.max(t.baseTime, t.stream.bufferedSeconds);
       }
       t.pendingSeek = undefined;
 

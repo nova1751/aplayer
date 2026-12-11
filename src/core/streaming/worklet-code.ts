@@ -15,6 +15,8 @@ export const STREAM_WORKLET_NAME = 'aplayer-stream-processor';
 
 /** Audio queued before output starts after a reset (start, seek, manual switch). */
 export const START_BUFFER_SECONDS = 0.25;
+/** Shorter cushion when seeking within bytes already buffered in local memory. */
+export const CACHED_SEEK_BUFFER_SECONDS = 0.03;
 /** Audio queued before output resumes after the queue ran dry mid-track. */
 export const REBUFFER_SECONDS = 1;
 
@@ -88,7 +90,8 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         this.droppedIds.clear();
         this.underrunTrackId = 0;
         this.quantaSinceStatus = 0;
-        this.bufferFrames = START_FRAMES;
+        this.bufferFrames =
+          typeof msg.bufferFrames === 'number' ? msg.bufferFrames : START_FRAMES;
         break;
       case 'dropAfter': {
         const idx = this.tracks.findIndex((t) => t.id === msg.trackId);

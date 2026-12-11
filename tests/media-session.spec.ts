@@ -244,3 +244,49 @@ test('the system media element carries one continuous mix and follows pause and 
   });
   expect(result).toEqual([true, true, true, 'ended', null, 'auto']);
 });
+
+test('media session fastSeek scrubbing coalesces seeks while keeping system position responsive', async ({
+  page,
+}) => {
+  await mount(page, true);
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+
+  const result = await page.evaluate(async () => {
+    const p = window.player;
+    const { handlers, positions } = window.sessionProbe;
+    const seekto = handlers.get('seekto')!;
+    const calls: number[] = [];
+    const origSeek = p.seek.bind(p);
+    p.seek = (time: number) => {
+      calls.push(time);
+      return origSeek(time);
+    };
+
+    // Rapid scrubbing fires fastSeek: true repeatedly without invoking player.seek yet.
+    seekto({ action: 'seekto', seekTime: 0.4, fastSeek: true });
+    seekto({ action: 'seekto', seekTime: 0.8, fastSeek: true });
+    seekto({ action: 'seekto', seekTime: 1.1, fastSeek: true });
+    const midCalls = [...calls];
+    const midPosition = positions.at(-1)?.position;
+
+    // Final release (fastSeek: false) commits immediately once.
+    seekto({ action: 'seekto', seekTime: 1.2, fastSeek: false });
+    const releaseCalls = [...calls];
+
+    // If a platform omits the final non-fastSeek event, the trailing scrub commits automatically.
+    seekto({ action: 'seekto', seekTime: 1.4, fastSeek: true });
+    const beforeTimer = [...calls];
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const afterTimer = [...calls];
+    return { midCalls, midPosition, releaseCalls, beforeTimer, afterTimer };
+  });
+
+  expect(result.midCalls).toEqual([]);
+  expect(result.midPosition).toBe(1.1);
+  expect(result.releaseCalls).toEqual([1.2]);
+  expect(result.beforeTimer).toEqual([1.2]);
+  expect(result.afterTimer).toEqual([1.2, 1.4]);
+});

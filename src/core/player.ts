@@ -1,5 +1,5 @@
 import type * as API from '../types';
-import { connectMediaSession } from './media-session';
+import { cancelPendingMediaSessionSeek, connectMediaSession } from './media-session';
 import { AlbumAudio } from './album-audio';
 
 import utils from './utils';
@@ -222,12 +222,16 @@ class APlayer {
     });
 
     // show audio loaded bar: to inform interested parties of progress downloading the media
-    this.on('progress', () => {
-      const percentage = this.audio.buffered.length
-        ? this.audio.buffered.end(this.audio.buffered.length - 1) / this.duration
-        : 0;
+    const syncLoadedBar = () => {
+      const percentage =
+        this.duration > 0 && this.audio.buffered.length
+          ? this.audio.buffered.end(this.audio.buffered.length - 1) / this.duration
+          : 0;
       this.bar.set('loaded', percentage, 'width');
-    });
+    };
+    this.on('progress', syncLoadedBar);
+    this.on('emptied', syncLoadedBar);
+    this.on('durationchange', syncLoadedBar);
 
     // audio download error: an error occurs
     let failures = 0;
@@ -364,6 +368,7 @@ class APlayer {
       } else {
         previous.src = '';
       }
+      this.bar.set('loaded', 0, 'width');
     }
     if (media === this.albumAudio) {
       media.src = audio.url;
@@ -456,6 +461,7 @@ class APlayer {
 
   seek(time: number) {
     if (!Number.isFinite(time)) return;
+    cancelPendingMediaSessionSeek(this);
     time = Math.max(time, 0);
     time = Math.min(time, this.duration);
     this.audio.currentTime = time;
