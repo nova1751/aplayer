@@ -290,3 +290,66 @@ test('media session fastSeek scrubbing coalesces seeks while keeping system posi
   expect(result.beforeTimer).toEqual([1.2]);
   expect(result.afterTimer).toEqual([1.2, 1.4]);
 });
+
+test('gapless track transitions never flash MediaSession paused and fastSeek release never bounces to old position', async ({
+  page,
+}) => {
+  await mount(page, true);
+  // Spy on every setter write to playbackState and every setPositionState call.
+  await page.evaluate(() => {
+    const ms = navigator.mediaSession as MediaSession & {
+      _state?: MediaSessionPlaybackState;
+      _states?: MediaSessionPlaybackState[];
+      _titlePositions?: Array<{ title: string | undefined; pos: number | undefined }>;
+    };
+    const states: MediaSessionPlaybackState[] = [];
+    const titlePositions: Array<{ title: string | undefined; pos: number | undefined }> = [];
+    let currentState: MediaSessionPlaybackState = ms.playbackState;
+    Object.defineProperty(ms, 'playbackState', {
+      configurable: true,
+      get: () => currentState,
+      set: (v: MediaSessionPlaybackState) => {
+        currentState = v;
+        states.push(v);
+      },
+    });
+    const origSetPos = ms.setPositionState!.bind(ms);
+    ms.setPositionState = (state?: MediaPositionState) => {
+      titlePositions.push({ title: ms.metadata?.title, pos: state?.position });
+      return origSetPos(state);
+    };
+    ms._states = states;
+    ms._titlePositions = titlePositions;
+  });
+
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+
+  // Record writes strictly across the gapless handoff from First -> Second.
+  await page.evaluate(() => {
+    const ms = navigator.mediaSession as MediaSession & { _states?: MediaSessionPlaybackState[] };
+    ms._states!.length = 0;
+  });
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Second');
+  const statesAcrossBoundary = await page.evaluate(() => {
+    const ms = navigator.mediaSession as MediaSession & { _states?: MediaSessionPlaybackState[] };
+    return [...ms._states!];
+  });
+  expect(statesAcrossBoundary).not.toContain('paused');
+
+  // Verify fastSeek commit from current position (~0.1s) to 1.2s never emits an intermediate bounce back below 1.0s.
+  const seekPositions = await page.evaluate(() => {
+    const { handlers, positions } = window.sessionProbe;
+    const seekto = handlers.get('seekto')!;
+    const startIdx = positions.length;
+    seekto({ action: 'seekto', seekTime: 1.2, fastSeek: true });
+    seekto({ action: 'seekto', seekTime: 1.2, fastSeek: false });
+    return positions.slice(startIdx).map((p) => p?.position);
+  });
+  expect(seekPositions.length).toBeGreaterThan(0);
+  expect(seekPositions.every((pos) => typeof pos === 'number' && pos >= 1.15)).toBe(true);
+});

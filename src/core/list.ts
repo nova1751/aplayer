@@ -252,8 +252,7 @@ class List {
       this.player.hls = null;
     }
     if (this.player.audio === this.player.nativeAudio) {
-      this.player.nativeAudio.removeAttribute('src');
-      this.player.nativeAudio.load();
+      this.player.clearNativeSource();
     } else {
       this.player.audio.src = '';
     }

@@ -5,21 +5,71 @@ import type { NormalizedTrack } from '../types';
 let owner: APlayer | undefined;
 let publishedTrack: NormalizedTrack | null = null;
 const playing = new Set<APlayer>();
+/** Tracks players whose `playing` activation was deferred across a synchronous gapless handoff. */
+const deferredPlaying = new Set<APlayer>();
 
 /** Delay before committing a trailing `fastSeek` scrub when a platform omits the final release event. */
 const FAST_SEEK_COMMIT_MS = 180;
 let pendingFastSeek:
   | { player: APlayer; track: NormalizedTrack | null; time: number; timer: number }
   | undefined;
+/** Preserves the committed fastSeek target synchronously across `player.seek()` so `seeking` never bounces to the old time. */
+let committingFastSeek:
+  | { player: APlayer; track: NormalizedTrack | null; time: number }
+  | undefined;
 
-export function cancelPendingMediaSessionSeek(player: APlayer) {
-  if (pendingFastSeek?.player === player) clearPendingFastSeek();
+export function cancelPendingMediaSessionSeek(player: APlayer, resync = false): boolean {
+  if (pendingFastSeek?.player === player) {
+    clearPendingFastSeek();
+    if (resync && !isGaplessHandoff(player)) syncClock(player);
+    return true;
+  }
+  return false;
+}
+
+export function syncMediaSessionClock(player: APlayer) {
+  if (!isGaplessHandoff(player)) syncClock(player);
+}
+
+export function commitPendingMediaSessionSeek(player: APlayer) {
+  if (pendingFastSeek?.player !== player) return;
+  if (player.audio.ended) {
+    clearPendingFastSeek();
+    return;
+  }
+  const entry = pendingFastSeek;
+  clearPendingFastSeek();
+  commitSeekTarget(entry.player, entry.track, entry.time);
 }
 
 function clearPendingFastSeek() {
   if (!pendingFastSeek) return;
   clearTimeout(pendingFastSeek.timer);
   pendingFastSeek = undefined;
+}
+
+function commitSeekTarget(player: APlayer, track: NormalizedTrack | null, time: number) {
+  if (player.destroyed || player.currentTrack !== track) return;
+  let settled = false;
+  const offSeeked = player.on('seeked', () => {
+    settled = true;
+  });
+  committingFastSeek = { player, track, time };
+  try {
+    player.seek(time);
+  } finally {
+    offSeeked();
+    if (committingFastSeek?.player === player) committingFastSeek = undefined;
+  }
+  // If the seek was rejected synchronously (no `seeked` and not asynchronously `seeking`),
+  // resync OS clock to the actual playback position instead of leaving the preview stuck.
+  if (!settled && !player.audio.seeking && !player.destroyed && player.currentTrack === track) {
+    syncClock(player);
+  }
+}
+
+function isGaplessHandoff(player: APlayer) {
+  return player.audio === player.albumAudio && player.albumAudio.isGaplessTransition;
 }
 
 // Safari makes a Web Audio context eligible for Now Playing in the playback category.
@@ -84,29 +134,34 @@ function updateMetadata(session: MediaSession, track: NormalizedTrack) {
   if (src && pin) pinArtwork(session, track, info, src);
 }
 
-function syncClock(player: APlayer, overridePosition?: number) {
+function syncClock(player: APlayer, overridePosition?: number, ignoreCommitting = false) {
   if (owner !== player) return;
   const { mediaSession: session } = navigator;
   const { duration, currentTime, playbackRate, seeking } = player.audio;
-  const position =
-    overridePosition ??
-    (pendingFastSeek &&
+  const activeSeek =
+    pendingFastSeek &&
     pendingFastSeek.player === player &&
     pendingFastSeek.track === player.currentTrack
-      ? pendingFastSeek.time
-      : currentTime);
-  session.playbackState = playing.has(player) && !seeking ? 'playing' : 'paused';
+      ? pendingFastSeek
+      : !ignoreCommitting &&
+          committingFastSeek &&
+          committingFastSeek.player === player &&
+          committingFastSeek.track === player.currentTrack
+        ? committingFastSeek
+        : undefined;
+  const position = overridePosition ?? (activeSeek ? activeSeek.time : currentTime);
+  const rateZero = playbackRate === 0;
+  session.playbackState = playing.has(player) && !seeking && !rateZero ? 'playing' : 'paused';
   if (
     Number.isFinite(duration) &&
     duration > 0 &&
     Number.isFinite(position) &&
-    Number.isFinite(playbackRate) &&
-    playbackRate !== 0
+    Number.isFinite(playbackRate)
   ) {
     session.setPositionState?.({
       duration,
       position: Math.max(0, Math.min(position, duration)),
-      playbackRate,
+      playbackRate: rateZero ? 1 : playbackRate,
     });
   } else {
     session.setPositionState?.();
@@ -114,6 +169,11 @@ function syncClock(player: APlayer, overridePosition?: number) {
 }
 
 function seek(player: APlayer, seconds: number | undefined, fastSeek = false) {
+  if (player.disableTimeupdate) {
+    clearPendingFastSeek();
+    syncClock(player);
+    return;
+  }
   if (
     seconds === undefined ||
     !Number.isFinite(seconds) ||
@@ -123,28 +183,23 @@ function seek(player: APlayer, seconds: number | undefined, fastSeek = false) {
     return;
   }
   const clamped = Math.max(0, Math.min(seconds, player.duration));
+  const track = player.currentTrack;
   clearPendingFastSeek();
   if (fastSeek) {
     // OS scrubbers emit high-frequency `fastSeek: true` events while dragging;
     // keep the system thumb responsive without storming decoder/network seeks.
-    const track = player.currentTrack;
     const timer = window.setTimeout(() => {
       const entry = pendingFastSeek;
       pendingFastSeek = undefined;
-      if (
-        entry &&
-        owner === entry.player &&
-        !entry.player.destroyed &&
-        entry.player.currentTrack === entry.track
-      ) {
-        entry.player.seek(entry.time);
+      if (entry && owner === entry.player) {
+        commitSeekTarget(entry.player, entry.track, entry.time);
       }
     }, FAST_SEEK_COMMIT_MS);
     pendingFastSeek = { player, track, time: clamped, timer };
     syncClock(player, clamped);
     return;
   }
-  player.seek(clamped);
+  commitSeekTarget(player, track, clamped);
 }
 
 const actions = {
@@ -203,8 +258,22 @@ function activate(player: APlayer) {
 
 function relinquish(player: APlayer, clear: boolean) {
   playing.delete(player);
+  deferredPlaying.delete(player);
   if (owner !== player) return;
-  if (clear) clearPendingFastSeek();
+  if (clear) {
+    clearPendingFastSeek();
+  } else if (isGaplessHandoff(player)) {
+    // Pausing mid-handoff (e.g. inside `emptied`) must not publish the previous track's title
+    // paired with the incoming track's duration; `trackchange` publishes the new track once.
+    if (pendingFastSeek?.player === player) clearPendingFastSeek();
+    const previous = [...playing].pop();
+    if (previous) return activate(previous);
+    return;
+  } else if (pendingFastSeek?.player === player) {
+    // Pausing during an active fastSeek preview commits that preview synchronously
+    // so the player and OS clock freeze at the exact same position.
+    commitPendingMediaSessionSeek(player);
+  }
   const previous = [...playing].pop();
   if (previous) return activate(previous);
   if (!clear) return syncClock(player); // Keep the paused player reachable from the play key.
@@ -225,16 +294,38 @@ export function connectMediaSession(player: APlayer) {
   if (!player.options.mediaSession || !navigator.mediaSession) return;
   player.on('playing', () => {
     if (player.destroyed || player.audio.paused || !player.currentTrack) return;
+    // Defer publishing during a synchronous gapless handoff so `trackchange` emits
+    // the new track's title, duration, position, and playing state once atomically.
+    // A player already continuously sounding keeps its existing order and ownership.
+    if (isGaplessHandoff(player)) {
+      if (!playing.has(player)) {
+        playing.add(player);
+        deferredPlaying.add(player);
+      }
+      return;
+    }
     playing.delete(player);
     playing.add(player);
+    deferredPlaying.delete(player);
     activate(player);
   });
-  player.on('pause', () => relinquish(player, false));
+  player.on('pause', () => {
+    // When native audio ends naturally, browsers emit `pause` with `audio.ended === true`
+    // right before `ended`; drop any pending fastSeek preview instead of committing it.
+    if (player.audio.ended && pendingFastSeek?.player === player) clearPendingFastSeek();
+    relinquish(player, false);
+  });
   player.on('destroy', () => relinquish(player, true));
+  player.on('listclear', () => {
+    if (pendingFastSeek?.player === player) clearPendingFastSeek();
+  });
   player.on('trackchange', ({ track }) => {
     if (pendingFastSeek?.player === player) clearPendingFastSeek();
+    const shouldActivate = deferredPlaying.delete(player) && playing.has(player);
     if (!track) return relinquish(player, true);
-    if (owner === player) {
+    if (shouldActivate) {
+      activate(player);
+    } else if (owner === player) {
       updateMetadata(navigator.mediaSession, track);
       syncClock(player);
     }
@@ -242,11 +333,33 @@ export function connectMediaSession(player: APlayer) {
   for (const event of ['waiting', 'ended', 'emptied', 'error'] as const) {
     player.on(event, () => {
       if (event !== 'waiting' && pendingFastSeek?.player === player) clearPendingFastSeek();
+      // During a synchronous gapless handoff, the successor is already sounding in the worklet:
+      // never flash `paused` or publish the next track's duration under the previous track's title.
+      if (isGaplessHandoff(player)) {
+        if (event === 'waiting' || event === 'error') {
+          playing.delete(player);
+          deferredPlaying.delete(player);
+        }
+        return;
+      }
       playing.delete(player);
+      deferredPlaying.delete(player);
       syncClock(player);
     });
   }
   for (const event of ['seeking', 'seeked', 'durationchange', 'ratechange'] as const) {
-    player.on(event, () => syncClock(player));
+    player.on(event, () => {
+      if (isGaplessHandoff(player)) {
+        return;
+      }
+      // AlbumAudio fires `seeking` before updating `baseTime` and emits `seeked` synchronously
+      // once the landed target is committed; skip the pre-update `seeking` read so OS scrubbers
+      // never see a stale bounce back to the pre-seek position.
+      if (event === 'seeking' && player.audio === player.albumAudio && !player.audio.seeking) {
+        return;
+      }
+      // `seeked` reflects the actual landed position (which may have been redirected inside `seeking`).
+      syncClock(player, undefined, event === 'seeked');
+    });
   }
 }

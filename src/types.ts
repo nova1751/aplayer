@@ -81,7 +81,11 @@ export interface MediaClock extends EventTarget {
   readonly ended: boolean;
   readonly seeking: boolean;
   readonly playbackRate: number;
-  readonly buffered: { readonly length: number; end(index: number): number };
+  readonly buffered: {
+    readonly length: number;
+    start?(index: number): number;
+    end(index: number): number;
+  };
   src: string;
   currentTime: number;
   volume: number;

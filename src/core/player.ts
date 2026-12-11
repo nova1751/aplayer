@@ -1,5 +1,10 @@
 import type * as API from '../types';
-import { cancelPendingMediaSessionSeek, connectMediaSession } from './media-session';
+import {
+  cancelPendingMediaSessionSeek,
+  commitPendingMediaSessionSeek,
+  connectMediaSession,
+  syncMediaSessionClock,
+} from './media-session';
 import { AlbumAudio } from './album-audio';
 
 import utils from './utils';
@@ -193,11 +198,25 @@ class APlayer {
       }
     });
 
+    const syncProgressUI = () => {
+      if (this.disableTimeupdate || this.audio.seeking) return;
+      const time = this.audio.currentTime;
+      const duration = this.duration;
+      this.bar.set('played', duration > 0 ? time / duration : 0, 'width');
+      this.template.updateSeekPosition(time, duration);
+      this.lrc?.update();
+      const formatted = utils.secondToTime(time);
+      if (this.template.ptime.innerHTML !== formatted) {
+        this.template.ptime.innerHTML = formatted;
+      }
+    };
+
     this.on('pause', () => {
       this.endedPause = this.audio.ended;
       if (!this.paused) {
         this.setUIPaused();
       }
+      syncProgressUI();
     });
 
     this.on('seeking', () => {
@@ -209,30 +228,25 @@ class APlayer {
       this.on(event, () => this.container.classList.remove('aplayer-loading'));
     }
 
-    this.on('timeupdate', () => {
-      if (!this.disableTimeupdate) {
-        this.bar.set('played', this.audio.currentTime / this.duration, 'width');
-        this.template.updateSeekPosition(this.audio.currentTime, this.duration);
-        this.lrc?.update();
-        const currentTime = utils.secondToTime(this.audio.currentTime);
-        if (this.template.ptime.innerHTML !== currentTime) {
-          this.template.ptime.innerHTML = currentTime;
-        }
-      }
-    });
+    this.on('timeupdate', syncProgressUI);
+    this.on('seeked', syncProgressUI);
 
     // show audio time: the metadata has loaded or changed
     this.on('durationchange', () => {
-      this.template.updateSeekPosition(this.audio.currentTime, this.duration);
       this.template.dtime.textContent = utils.secondToTime(this.duration);
+      syncProgressUI();
     });
 
     // show audio loaded bar: to inform interested parties of progress downloading the media
     const syncLoadedBar = () => {
-      const percentage =
-        this.duration > 0 && this.audio.buffered.length
-          ? this.audio.buffered.end(this.audio.buffered.length - 1) / this.duration
+      const buffered = this.audio.buffered;
+      // Single-bar UI starts at 0: only report the first contiguous range starting at 0
+      // (allow small container lead-in tolerance up to 0.5 s) so holes are never painted over.
+      const end =
+        buffered.length > 0 && (buffered.start ? buffered.start(0) : 0) <= 0.5
+          ? buffered.end(0)
           : 0;
+      const percentage = this.duration > 0 ? end / this.duration : 0;
       this.bar.set('loaded', percentage, 'width');
     };
     this.on('progress', syncLoadedBar);
@@ -327,10 +341,16 @@ class APlayer {
     this.customReady = null;
   }
 
+  clearNativeSource() {
+    this.nativeAudio.pause();
+    if (this.nativeAudio.srcObject) this.nativeAudio.srcObject = null;
+    if (this.nativeAudio.hasAttribute('src')) this.nativeAudio.removeAttribute('src');
+    this.nativeAudio.load();
+  }
+
   private loadCustom(handler: API.CustomSource, track: API.NormalizedTrack) {
-    if (this.nativeAudio.hasAttribute('src')) {
-      this.nativeAudio.removeAttribute('src');
-      this.nativeAudio.load();
+    if (this.nativeAudio.srcObject || this.nativeAudio.hasAttribute('src')) {
+      this.clearNativeSource();
     }
     const request = new AbortController();
     this.customRequest = request;
@@ -370,8 +390,7 @@ class APlayer {
       media.muted = previous.muted;
       previous.pause();
       if (previous === this.nativeAudio) {
-        this.nativeAudio.removeAttribute('src');
-        this.nativeAudio.load();
+        this.clearNativeSource();
       } else {
         previous.src = '';
       }
@@ -382,6 +401,7 @@ class APlayer {
       if (!this.paused || this.resumeOnSwitch) this.play();
       return;
     }
+    if (this.nativeAudio.srcObject) this.nativeAudio.srcObject = null;
 
     let type = audio.type;
     const custom = this.options.customAudioType?.[type];
@@ -435,9 +455,8 @@ class APlayer {
       this.hls.destroy();
       this.hls = null;
     }
-    if (this.nativeAudio.hasAttribute('src')) {
-      this.nativeAudio.removeAttribute('src');
-      this.nativeAudio.load();
+    if (this.nativeAudio.srcObject || this.nativeAudio.hasAttribute('src')) {
+      this.clearNativeSource();
     }
     this.seek(0);
     const resume = !this.paused || this.resumeOnSwitch;
@@ -468,15 +487,34 @@ class APlayer {
 
   seek(time: number) {
     if (!Number.isFinite(time)) return;
-    cancelPendingMediaSessionSeek(this);
+    const cancelledPreview = cancelPendingMediaSessionSeek(this);
     const rev = ++this.seekRevision;
     const beforeSeeking = this.seekingCount;
     const albumAudio = this.audio === this.albumAudio ? this.albumAudio : undefined;
     const beforeAlbumSeekGen = albumAudio?.seekGeneration;
     const track = this.currentTrack;
+    let settled = false;
+    const offSeeked = cancelledPreview
+      ? this.on('seeked', () => {
+          settled = true;
+        })
+      : undefined;
     time = Math.max(time, 0);
     if (this.duration > 0) time = Math.min(time, this.duration);
-    this.audio.currentTime = time;
+    try {
+      this.audio.currentTime = time;
+    } finally {
+      offSeeked?.();
+    }
+    if (
+      cancelledPreview &&
+      !settled &&
+      !this.audio.seeking &&
+      !this.destroyed &&
+      this.currentTrack === track
+    ) {
+      syncMediaSessionClock(this);
+    }
     if (
       this.seekRevision !== rev ||
       this.seekingCount > beforeSeeking + 1 ||
@@ -487,9 +525,10 @@ class APlayer {
     ) {
       return;
     }
-    this.template.updateSeekPosition(time, this.duration);
-    this.bar.set('played', this.duration > 0 ? time / this.duration : 0, 'width');
-    this.template.ptime.innerHTML = utils.secondToTime(time);
+    const shown = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : time;
+    this.template.updateSeekPosition(shown, this.duration);
+    this.bar.set('played', this.duration > 0 ? shown / this.duration : 0, 'width');
+    this.template.ptime.innerHTML = utils.secondToTime(shown);
   }
 
   get currentTrack(): API.NormalizedTrack | null {
@@ -563,6 +602,7 @@ class APlayer {
     this.resumeOnSwitch = false;
     this.setUIPaused();
     this.audio.pause();
+    commitPendingMediaSessionSeek(this);
     this.endedPause = false;
   }
 
@@ -649,8 +689,7 @@ class APlayer {
     this.container.innerHTML = '';
     this.hls?.destroy();
     this.albumAudio?.destroy();
-    this.nativeAudio.removeAttribute('src');
-    this.nativeAudio.load();
+    this.clearNativeSource();
     clearTimeout(this.noticeTime);
     this.controller.destroy();
     for (const name of playerClasses)

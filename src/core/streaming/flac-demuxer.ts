@@ -252,7 +252,12 @@ export class FlacDemuxer implements StreamDemuxer {
     if (totalLen && fmt.duration && fmt.duration > 0) {
       const dataSize = Math.max(0, totalLen - fmt.dataOffset);
       const byteOffset = fmt.dataOffset + Math.floor((clampedSec / fmt.duration) * dataSize);
-      return { byteOffset, targetSample, streamSample: targetSample };
+      return {
+        byteOffset,
+        targetSample,
+        streamSample: byteOffset === fmt.dataOffset ? 0 : targetSample,
+        approximate: byteOffset > fmt.dataOffset,
+      };
     }
     return null;
   }
@@ -420,6 +425,7 @@ export class FlacDemuxer implements StreamDemuxer {
 
       if (splitPos > 0) {
         const frameData = this.buf.slice(0, splitPos);
+        const exactSample = f0.variableBlockSize || fixedBlock;
         const sampleOffset = f0.variableBlockSize
           ? f0.number
           : fixedBlock
@@ -429,7 +435,7 @@ export class FlacDemuxer implements StreamDemuxer {
           data: frameData,
           timestampUs: Math.round((sampleOffset / fmt.sampleRate) * 1_000_000),
           durationUs: Math.round((f0.blockSize / fmt.sampleRate) * 1_000_000),
-          sampleOffset,
+          sampleOffset: exactSample ? sampleOffset : undefined,
           samples: f0.blockSize,
         });
         this.sampleCursor = sampleOffset + f0.blockSize;
@@ -443,6 +449,7 @@ export class FlacDemuxer implements StreamDemuxer {
         if (end >= f0.headerEnd + 2) {
           const storedCrc16 = (this.buf[end - 2] << 8) | this.buf[end - 1];
           if (flacCrc16(this.buf, 0, end - 2) === storedCrc16) {
+            const exactSample = f0.variableBlockSize || fixedBlock;
             const sampleOffset = f0.variableBlockSize
               ? f0.number
               : fixedBlock
@@ -452,7 +459,7 @@ export class FlacDemuxer implements StreamDemuxer {
               data: this.buf.slice(0, end),
               timestampUs: Math.round((sampleOffset / fmt.sampleRate) * 1_000_000),
               durationUs: Math.round((f0.blockSize / fmt.sampleRate) * 1_000_000),
-              sampleOffset,
+              sampleOffset: exactSample ? sampleOffset : undefined,
               samples: f0.blockSize,
             });
             this.sampleCursor = sampleOffset + f0.blockSize;

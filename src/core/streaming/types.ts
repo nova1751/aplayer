@@ -56,6 +56,8 @@ export interface SeekTarget {
    * when byteOffset lies inside the priming region that must still be trimmed.
    */
   streamSample: number;
+  /** True when byteOffset was estimated without a seek index and should be calibrated from frame headers. */
+  approximate?: boolean;
 }
 
 export interface StreamDemuxer {

@@ -253,14 +253,19 @@ export class SongCache {
     this.pruneSource(handle.key);
   }
 
-  /** Whether any active download for `(key, version)` is positioned at or before `offset`. */
-  hasCoveringDownload(key: string, offset: number, expectedVersion?: number): boolean {
+  /** Whether any active download for `(key, version)` is positioned within `maxDistance` bytes before `offset`. */
+  hasCoveringDownload(
+    key: string,
+    offset: number,
+    expectedVersion?: number,
+    maxDistance = Number.POSITIVE_INFINITY,
+  ): boolean {
     const source = this.sources.get(key);
     const ver = expectedVersion && expectedVersion > 0 ? expectedVersion : source?.version;
     for (const dl of this.downloads) {
       if (dl.key !== key) continue;
       if (ver !== undefined && dl.version !== 0 && dl.version !== ver) continue;
-      if (dl.position <= offset) return true;
+      if (dl.position <= offset && offset - dl.position <= maxDistance) return true;
     }
     return false;
   }
@@ -309,11 +314,11 @@ export class SongCache {
     neededBytes: number,
     writeProtect?: { key: string; start: number; end: number },
     keepKey?: string,
-  ): boolean {
-    if (neededBytes === 0) return true;
-    if (this.maxBytes === 0 || neededBytes > this.maxBytes) return false;
+  ): CacheSource[] | null {
+    if (neededBytes === 0) return [];
+    if (this.maxBytes === 0 || neededBytes > this.maxBytes) return null;
     const deficit = this.totalBytes + neededBytes - this.maxBytes;
-    if (deficit <= 0) return true;
+    if (deficit <= 0) return [];
 
     // Collect evictable candidates first so a failed write never partially evicts other entries.
     const candidates: Array<{ ownerKey: string; owner: CacheSource; part: CachePart }> = [];
@@ -325,11 +330,11 @@ export class SongCache {
         evictableBytes += part.bytes.byteLength;
       }
     }
-    if (evictableBytes < deficit) return false;
+    if (evictableBytes < deficit) return null;
 
     candidates.sort((a, b) => a.part.used - b.part.used);
     let freed = 0;
-    const touchedKeys = new Set<string>();
+    const touched = new Map<string, CacheSource>();
     for (const { ownerKey, owner, part } of candidates) {
       if (freed >= deficit) break;
       const idx = owner.parts.indexOf(part);
@@ -339,12 +344,16 @@ export class SongCache {
       this.totalBytes -= len;
       freed += len;
       owner.meta.complete = false;
-      touchedKeys.add(ownerKey);
+      touched.set(ownerKey, owner);
     }
-    for (const k of touchedKeys) {
-      if (k !== keepKey) this.pruneSource(k);
+    const notifyList: CacheSource[] = [];
+    for (const [k, owner] of touched) {
+      if (k !== keepKey) {
+        if (owner.listeners.size > 0) notifyList.push(owner);
+        this.pruneSource(k);
+      }
     }
-    return true;
+    return notifyList;
   }
 
   /**
@@ -395,7 +404,8 @@ export class SongCache {
       return true;
     }
     // Check and evict atomically before creating a new CacheSource so failed writes never leak empty entries.
-    if (!this.evictFor(totalGapBytes, { key, start, end }, key)) return false;
+    const evictedSources = this.evictFor(totalGapBytes, { key, start, end }, key);
+    if (evictedSources === null) return false;
 
     const source = this.getOrCreate(key);
     for (const part of overlapping) part.used = ++this.clock;
@@ -416,6 +426,7 @@ export class SongCache {
     }
 
     this.notify(source);
+    for (const evicted of evictedSources) this.notify(evicted);
     return true;
   }
 
