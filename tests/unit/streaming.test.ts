@@ -145,7 +145,28 @@ function u32(val: number): Uint8Array {
   return b;
 }
 
-function buildMinimalMp4(samples: Uint8Array[], moovAtEnd = false): Uint8Array {
+function text(value: string): Uint8Array {
+  return Uint8Array.from(value, (c) => c.charCodeAt(0));
+}
+
+/** iTunes gapless metadata: moov/udta/meta(FullBox)/ilst/----{mean,name,data}. */
+function iTunSMPB(priming: number, padding: number, valid: number): Uint8Array {
+  const hex = (n: number, width: number) => n.toString(16).toUpperCase().padStart(width, '0');
+  const value = ` 00000000 ${hex(priming, 8)} ${hex(padding, 8)} ${hex(valid, 16)} 00000000`;
+  const freeform = box(
+    '----',
+    box('mean', u32(0), text('com.apple.iTunes')),
+    box('name', u32(0), text('iTunSMPB')),
+    box('data', u32(1), u32(0), text(value)),
+  );
+  return box('udta', box('meta', u32(0), box('hdlr', new Uint8Array(25)), box('ilst', freeform)));
+}
+
+function buildMinimalMp4(
+  samples: Uint8Array[],
+  moovAtEnd = false,
+  gapless: 'elst' | 'iTunSMPB' = 'elst',
+): Uint8Array {
   const ftyp = box('ftyp', new Uint8Array([0x4d, 0x34, 0x41, 0x20, 0, 0, 0, 0]));
   const mdatPayload = new Uint8Array(samples.reduce((s, x) => s + x.byteLength, 0));
   let mp = 0;
@@ -218,6 +239,10 @@ function buildMinimalMp4(samples: Uint8Array[], moovAtEnd = false): Uint8Array {
     // elst: skip 2112 priming samples, valid duration = 50ms
     const elst = box('elst', u32(0), u32(1), u32(50), u32(2112), u32(0x00010000));
     const edts = box('edts', elst);
+    if (gapless === 'iTunSMPB') {
+      // iTunes-style files carry no edit list, only the freeform metadata atom.
+      return box('moov', mvhd, box('trak', mdia), iTunSMPB(2112, 60, 900));
+    }
     const trak = box('trak', edts, mdia);
     return box('moov', mvhd, trak);
   };
@@ -295,7 +320,98 @@ test('Mp3Demuxer skips ID3v2, extracts Xing/LAME gapless metadata and strips ID3
   // Xing metadata frame and ID3v1 tail must not be emitted as audio frames.
   assert.equal(packets.length, 2);
   assert.equal(packets[0].data.byteLength, 417);
-  assert.ok(demuxer.seekPlan(0.1) !== null);
+
+  // Seeking to 0 starts at frame 0 and preserves LAME encoderDelay trimming.
+  const atStart = demuxer.seekPlan(0);
+  assert.deepEqual(atStart, {
+    byteOffset: demuxer.format?.dataOffset,
+    targetSample: 0,
+    streamSample: -576,
+  });
+
+  // Seeking into the track steps back 2 frames to warm up the MP3 bit reservoir.
+  const mid = demuxer.seekPlan(0.1);
+  assert.ok(mid);
+  assert.equal(mid.targetSample, 4410);
+  assert.equal(mid.streamSample, 4410 - 2 * 1152);
+});
+
+/**
+ * Build a 128 kbps mono CBR MP3 with LAME's padding schedule (417/418-byte frames), an
+ * `Info` header, and each audio frame's index stamped into its payload. Every frame also
+ * carries a decoy sync word (a 112 kbps header) that a mid-frame seek landing must reject.
+ */
+function buildCbrMp3(frameCount: number, delay: number, padding: number): Uint8Array {
+  const frac = (144000 * 128) % 44100;
+  let slotLag = frac;
+  const frames: Uint8Array[] = [];
+  for (let i = 0; i <= frameCount; i++) {
+    slotLag -= frac;
+    const pad = slotLag < 0 ? 1 : 0;
+    if (pad) slotLag += 44100;
+    const frame = new Uint8Array(417 + pad);
+    frame.set([0xff, 0xfb, 0x90 | (pad << 1), 0xc0], 0);
+    if (i === 0) {
+      const off = 4 + 17;
+      frame.set([0x49, 0x6e, 0x66, 0x6f], off); // 'Info'
+      const view = new DataView(frame.buffer);
+      view.setUint32(off + 4, 0x07, false);
+      view.setUint32(off + 8, frameCount, false);
+      // Leave bytes at 0 and give a misleading TOC: CBR seeking must not rely on either.
+      for (let t = 0; t < 100; t++) frame[off + 16 + t] = Math.min(255, t * 2);
+      const lameOff = off + 116;
+      frame.set([0x4c, 0x61, 0x76, 0x66], lameOff); // 'Lavf'
+      frame[lameOff + 21] = (delay >> 4) & 0xff;
+      frame[lameOff + 22] = ((delay & 0x0f) << 4) | ((padding >> 8) & 0x0f);
+      frame[lameOff + 23] = padding & 0xff;
+    } else {
+      new DataView(frame.buffer).setUint16(40, i - 1, false);
+      frame.set([0xff, 0xfb, 0x80, 0xc0], 300);
+    }
+    frames.push(frame);
+  }
+  const out = new Uint8Array(frames.reduce((sum, f) => sum + f.byteLength, 0));
+  let off = 0;
+  for (const f of frames) {
+    out.set(f, off);
+    off += f.byteLength;
+  }
+  return out;
+}
+
+test('Mp3Demuxer seeks CBR streams to the exact planned frame', () => {
+  const frameCount = 2000; // ~52 s
+  const stream = buildCbrMp3(frameCount, 576, 0);
+  const demuxer = new Mp3Demuxer(stream.byteLength);
+  demuxer.push(stream);
+  demuxer.flush();
+  const fmt = demuxer.format;
+  assert.ok(fmt);
+  assert.equal(fmt.totalFrames, frameCount * 1152 - 576);
+
+  for (const seconds of [0.05, 1, 7.3, 26, 51.5, fmt.duration ?? 0]) {
+    const plan = demuxer.seekPlan(seconds, stream.byteLength);
+    assert.ok(plan, `plan for ${seconds}s`);
+    const frameIndex = (plan.streamSample + 576) / 1152;
+    assert.ok(Number.isInteger(frameIndex), `frame-aligned plan for ${seconds}s`);
+    const warmup = plan.targetSample - plan.streamSample;
+    assert.ok(warmup >= 0 && warmup < 3 * 1152, `warmup ${warmup} for ${seconds}s`);
+
+    demuxer.resetForSeek(plan);
+    // Arbitrary chunking, as the network delivers it.
+    const tail = stream.subarray(plan.byteOffset);
+    const packets = [];
+    for (let i = 0; i < tail.byteLength; i += 997) {
+      packets.push(...demuxer.push(tail.subarray(i, i + 997)));
+    }
+    packets.push(...demuxer.flush());
+    assert.ok(packets.length > 0, `packets after ${seconds}s`);
+    const first = packets[0];
+    const stamped = new DataView(first.data.buffer, first.data.byteOffset).getUint16(40, false);
+    assert.equal(stamped, frameIndex, `landed on the planned frame for ${seconds}s`);
+    assert.equal(first.sampleOffset, frameIndex * 1152);
+    assert.equal(packets.length, frameCount - frameIndex);
+  }
 });
 
 test('FlacDemuxer captures STREAMINFO description and splits CRC-verified frames progressively', () => {
@@ -349,6 +465,30 @@ test('Mp4Demuxer streams fast-start and tail-moov M4A files with edit-list gaple
   const supplied = tailDemuxer.supplyMoov(tailFile.subarray(tailDemuxer.pendingMoovOffset));
   assert.equal(supplied.length, 3);
   assert.deepEqual(Array.from(supplied[2].data), [10, 11, 12]);
+});
+
+test('Mp4Demuxer reads iTunSMPB gapless metadata and seeks with priming in sample units', () => {
+  const samples = [Uint8Array.from([1, 2]), Uint8Array.from([3, 4]), Uint8Array.from([5, 6])];
+  const demuxer = new Mp4Demuxer();
+  demuxer.push(buildMinimalMp4(samples, false, 'iTunSMPB'));
+  const format = demuxer.format;
+  assert.equal(format?.trimStart, 2112);
+  assert.equal(format?.trimEnd, 3 * 1024 - 2112 - 900);
+  assert.equal(format?.totalFrames, 900);
+
+  // Seeking to 0 lands inside the priming: decode from packet 1 (sample time 1024)
+  // and drop the rest of the priming, so output starts on the first real sample.
+  const fromStart = demuxer.seekPlan(0);
+  assert.ok(fromStart);
+  assert.equal(fromStart.streamSample, 1024 - 2112);
+  assert.equal(1024 + (fromStart.targetSample - fromStart.streamSample), 2112);
+
+  // 441 frames in: start one AAC packet early (sample time 1024) and trim up to 2112 + 441.
+  const inside = demuxer.seekPlan(441 / 44100);
+  assert.ok(inside);
+  assert.equal(inside.targetSample, 441);
+  assert.equal(inside.streamSample, 1024 - 2112);
+  assert.equal(1024 + (inside.targetSample - inside.streamSample), 2112 + 441);
 });
 
 test('StreamingResampler is bit-exact on matching rates and continuous across chunks when resampling', () => {

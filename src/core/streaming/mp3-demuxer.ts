@@ -73,6 +73,8 @@ function ascii(buf: Uint8Array, offset: number, length: number): string {
 }
 
 interface XingInfo {
+  /** `Info` marks a CBR stream; `Xing` and `VBRI` mark VBR. */
+  tag: 'Xing' | 'Info' | 'VBRI';
   frames?: number;
   bytes?: number;
   toc?: Uint8Array;
@@ -120,7 +122,7 @@ function parseXingOrVbri(frame: Uint8Array, header: Mp3FrameHeader): XingInfo | 
           encoderPadding = ((b1 & 0x0f) << 8) | b2;
         }
       }
-      return { frames, bytes, toc, encoderDelay, encoderPadding };
+      return { tag, frames, bytes, toc, encoderDelay, encoderPadding };
     }
   }
 
@@ -129,7 +131,7 @@ function parseXingOrVbri(frame: Uint8Array, header: Mp3FrameHeader): XingInfo | 
     const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
     const bytes = view.getUint32(46, false);
     const frames = view.getUint32(50, false);
-    return { frames, bytes, encoderDelay: 0, encoderPadding: 0 };
+    return { tag: 'VBRI', frames, bytes, encoderDelay: 0, encoderPadding: 0 };
   }
 
   return null;
@@ -150,6 +152,14 @@ export class Mp3Demuxer implements StreamDemuxer {
   private samplesPerFrame = 1152;
   private audioDataBytes?: number;
   private expectedSampleRate = 0;
+  /** Set for CBR streams, where frame `j` starts about `dataOffset + j * frameBytes`. */
+  private cbr?: { frameBytes: number; bitrateKbps: number };
+  /** After a seek: the first sync must be confirmed by a second header before it is trusted. */
+  private resyncPending = false;
+  /** CBR seek: the audio frame index the plan's `streamSample` refers to. */
+  private seekFrame?: number;
+  /** CBR seek: frames before `seekFrame` that the request started inside of. */
+  private skipFrames = 0;
 
   private readonly contentLength?: number;
 
@@ -178,23 +188,59 @@ export class Mp3Demuxer implements StreamDemuxer {
       fmt.duration ? Math.min(targetSeconds, fmt.duration) : targetSeconds,
     );
     const targetSample = Math.round(clampedSec * fmt.sampleRate);
+    // Seeking to 0 starts at frame 0 and must still trim LAME's encoderDelay.
+    if (targetSample === 0) {
+      return { byteOffset: fmt.dataOffset, targetSample: 0, streamSample: -fmt.trimStart };
+    }
+    // Step back up to 2 frames so the MP3 bit reservoir warms up cleanly before targetSample.
+    const warmupSamples = 2 * this.samplesPerFrame;
+    const streamSample = Math.max(-fmt.trimStart, targetSample - warmupSamples);
+    const warmupSec = Math.max(0, (streamSample + fmt.trimStart) / fmt.sampleRate);
 
+    if (this.cbr) {
+      // CBR frames are evenly spaced, so the frame holding `streamSample` is known exactly.
+      // Start inside the frame before it: the first confirmed sync's byte position gives its
+      // index (tolerating ±½ frame of padding drift), and whole frames up to the planned one
+      // are dropped, so the stream never starts later than the plan.
+      const frame = Math.floor((streamSample + fmt.trimStart) / this.samplesPerFrame);
+      const byteOffset =
+        fmt.dataOffset + Math.max(0, Math.floor((frame - 1.5) * this.cbr.frameBytes));
+      return {
+        byteOffset,
+        targetSample,
+        streamSample: frame * this.samplesPerFrame - fmt.trimStart,
+      };
+    }
+
+    // VBR: the Xing TOC only resolves 1/256 of the file, so the landing frame is an estimate.
     if (this.toc && fmt.duration && fmt.duration > 0) {
       const dataSize = this.audioDataBytes ?? (totalLength ? totalLength - fmt.dataOffset : 0);
       if (dataSize > 0) {
-        const percent = Math.max(0, Math.min(99.99, (clampedSec / fmt.duration) * 100));
+        const totalEncodedSec =
+          (fmt.totalFrames !== undefined
+            ? fmt.totalFrames + fmt.trimStart + fmt.trimEnd
+            : fmt.duration * fmt.sampleRate) / fmt.sampleRate;
+        const percent = Math.max(0, Math.min(99.99, (warmupSec / totalEncodedSec) * 100));
         const idx = Math.floor(percent);
         const fa = this.toc[idx];
         const fb = idx < 99 ? this.toc[idx + 1] : 256;
         const fx = fa + (fb - fa) * (percent - idx);
         const byteOffset = fmt.dataOffset + Math.floor((fx / 256) * dataSize);
-        return { byteOffset, targetSample, streamSample: targetSample };
+        return {
+          byteOffset,
+          targetSample,
+          streamSample: byteOffset === fmt.dataOffset ? -fmt.trimStart : streamSample,
+        };
       }
     }
 
     if (fmt.byteRate && fmt.byteRate > 0) {
-      const byteOffset = fmt.dataOffset + Math.floor(clampedSec * fmt.byteRate);
-      return { byteOffset, targetSample, streamSample: targetSample };
+      const byteOffset = fmt.dataOffset + Math.floor(warmupSec * fmt.byteRate);
+      return {
+        byteOffset,
+        targetSample,
+        streamSample: byteOffset === fmt.dataOffset ? -fmt.trimStart : streamSample,
+      };
     }
 
     return null;
@@ -205,6 +251,32 @@ export class Mp3Demuxer implements StreamDemuxer {
     this.id3Skip = 0;
     this.fileCursor = target.byteOffset;
     this.sampleCursor = target.streamSample + (this.format?.trimStart ?? 0);
+    this.resyncPending = true;
+    this.skipFrames = 0;
+    this.seekFrame = this.cbr ? Math.round(this.sampleCursor / this.samplesPerFrame) : undefined;
+  }
+
+  /**
+   * Confirms the first sync after a seek (a mid-frame landing can hit a false 0xFFE
+   * pattern) and, for CBR, works out how many whole frames precede the planned one.
+   * Returns false when `header` is not a real frame start.
+   */
+  private confirmSeekSync(header: Mp3FrameHeader, eof: boolean): boolean | 'wait' {
+    if (!eof) {
+      if (this.buf.byteLength < header.frameLength + 4) return 'wait';
+      const next = parseMp3FrameHeader(this.buf, header.frameLength);
+      if (!next || next.sampleRate !== header.sampleRate || next.channels !== header.channels) {
+        return false;
+      }
+    }
+    this.resyncPending = false;
+    const dataOffset = this.format?.dataOffset ?? 0;
+    if (this.seekFrame !== undefined && this.cbr && header.bitrateKbps === this.cbr.bitrateKbps) {
+      const found = Math.round((this.fileCursor - dataOffset) / this.cbr.frameBytes);
+      this.skipFrames = Math.max(0, this.seekFrame - found);
+    }
+    this.seekFrame = undefined;
+    return true;
   }
 
   private consume(n: number) {
@@ -280,9 +352,23 @@ export class Mp3Demuxer implements StreamDemuxer {
         }
       }
 
+      if (this.format && this.resyncPending) {
+        const confirmed = this.confirmSeekSync(header, eof);
+        if (confirmed === 'wait') break;
+        if (!confirmed) {
+          this.consume(1);
+          continue;
+        }
+      }
+
       const frameBytes = this.buf.slice(0, header.frameLength);
       const frameOffset = this.fileCursor;
       this.consume(header.frameLength);
+
+      if (this.skipFrames > 0) {
+        this.skipFrames--;
+        continue;
+      }
 
       if (!this.format) {
         this.expectedSampleRate = header.sampleRate;
@@ -298,6 +384,14 @@ export class Mp3Demuxer implements StreamDemuxer {
             : undefined);
         this.audioDataBytes = rawBytes;
         this.toc = xing?.toc;
+        // `Info` is LAME's CBR tag; a stream without any tag is treated as CBR too.
+        if (!xing || xing.tag === 'Info') {
+          this.cbr = {
+            frameBytes:
+              (header.samplesPerFrame / 8) * ((header.bitrateKbps * 1000) / header.sampleRate),
+            bitrateKbps: header.bitrateKbps,
+          };
+        }
 
         let totalFrames: number | undefined;
         let duration: number | undefined;

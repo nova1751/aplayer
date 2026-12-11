@@ -8,5 +8,9 @@ declare global {
     submitted?: boolean;
     sequence: number[];
     gestures: string[];
+    mp3Delay: { mp3DecoderDelay(): Promise<number> };
+    ranges: string[];
+    times: number[];
+    nativeFrom?: number;
   }
 }

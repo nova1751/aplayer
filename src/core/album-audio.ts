@@ -21,7 +21,14 @@ type StreamTrack = {
   endedInWorklet: boolean;
   preloadAttempts: number;
   underrun: boolean;
+  /** The stream failed for good after audio reached the worklet; finish natively once it drains. */
+  streamFailed: boolean;
+  /** Position requested before the stream knew its format; applied when playback starts. */
+  pendingSeek?: number;
 };
+
+/** AudioContext.resume() did not complete; play this track through a media element instead. */
+class ContextStalledError extends Error {}
 
 type WorkletMessage =
   | {
@@ -40,11 +47,16 @@ type WorkletMessage =
       playedFrames: number;
       contextTime: number;
     }
-  | { type: 'underrun'; trackId: number }
+  | { type: 'underrun'; trackId: number; playedFrames: number; contextTime: number }
   | { type: 'resumed'; trackId: number; playedFrames: number; contextTime: number };
 
 /** Longest wait for AudioContext.resume(), before any user gesture, to treat playback as blocked. */
 const UNLOCK_TIMEOUT = 1000;
+/**
+ * Longest wait for AudioContext.resume() after a user gesture. A slow output device
+ * opens well within this; WebKit's `interrupted` state can keep resume() pending forever.
+ */
+const RESUME_TIMEOUT = 3000;
 const PRELOAD_SECONDS = 30;
 const RETRY_DELAY = 500;
 
@@ -66,6 +78,10 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private current?: StreamTrack;
   private next?: StreamTrack;
   private native?: HTMLAudioElement;
+  /** Persistent fallback element, pre-unlocked inside a user gesture for WebKit/iOS Safari. */
+  private fallback?: HTMLAudioElement;
+  private fallbackUnlocked = false;
+  private fallbackMarkUrl?: string;
   private output?: HTMLAudioElement;
   private playing = false;
   private playRevision = 0;
@@ -74,6 +90,9 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private tick?: number;
   private preloadTimer?: number;
   private level = 1;
+  /** The running context was suspended or interrupted under us while playing. */
+  private contextStalled = false;
+  private contextStallTimer?: number;
   private silent = false;
   /** URLs confirmed to require native playback (unsupported streaming format or CORS-blocked). */
   private readonly nativeOnlyUrls = new Set<string>();
@@ -105,6 +124,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       endedInWorklet: false,
       preloadAttempts: 0,
       underrun: false,
+      streamFailed: false,
     };
   }
 
@@ -118,6 +138,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   set src(url: string) {
     ++this.playRevision;
+    const wasPlaying = this.playing;
     if (!url) this.output?.pause();
     clearTimeout(this.preloadTimer);
 
@@ -136,22 +157,27 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
     this.next = undefined;
     if (adoptPlaying && candidate) {
+      // The successor is already sounding in the worklet. A pause that landed between
+      // the worklet's boundary and this handler must stay paused: play() resumes it.
       this.current = candidate;
-      this.playing = true;
+      this.playing = wasPlaying;
       candidate.stream?.setCallbacks(this.makeActiveCallbacks(candidate));
+      if (!wasPlaying) candidate.stream?.setPaused(true);
     } else if (reusePreloaded && candidate) {
       this.current = candidate;
       this.playing = false;
       this.postWorklet({ type: 'pause' });
       this.postWorklet({ type: 'reset', minTrackId: candidate.id });
     } else {
-      this.current = url ? this.createTrack(url) : undefined;
+      const track = url ? this.createTrack(url) : undefined;
+      this.current = track;
       this.playing = false;
       this.postWorklet({ type: 'pause' });
-      this.postWorklet({ type: 'reset', minTrackId: this.nextTrackId });
+      this.postWorklet({ type: 'reset', minTrackId: track?.id ?? this.nextTrackId });
     }
 
     this.stopTick();
+    this.clearContextStall();
     this.releaseNative();
     this.emit('emptied');
     this.emit('durationchange');
@@ -226,10 +252,15 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     const clamped = Math.max(0, t.duration > 0 ? Math.min(time, t.duration) : time);
     clearTimeout(this.preloadTimer);
 
-    if (t.stream?.audioFormat) {
+    // Plan the seek first: when the stream cannot seek, keep playing undisturbed.
+    const landed = t.stream?.audioFormat ? t.stream.seek(clamped) : null;
+    if (t.stream && landed !== null) {
       // Allocate a fresh worklet trackId so any in-flight chunks from before the seek are ignored.
+      // The stream only pushes after an await, so assigning the id now is race-free.
       t.id = this.nextTrackId++;
       t.endedInWorklet = false;
+      t.streamFailed = false;
+      t.pendingSeek = undefined;
       t.playedFrames = 0;
       t.queuedFrames = 0;
       t.underrun = false;
@@ -241,8 +272,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       }
 
       this.postWorklet({ type: 'reset', minTrackId: t.id });
-      const landed = t.stream.seek(clamped);
-      t.baseTime = landed ?? clamped;
+      t.baseTime = landed;
       t.bufferedSeconds = t.baseTime;
       t.statusCtxTime = this.ctx?.currentTime ?? 0;
 
@@ -256,8 +286,10 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       } else {
         t.stream.setPaused(true);
       }
-    } else {
+    } else if (!t.inWorklet) {
+      // Not sounding yet (never played, or the format is still unknown): start here.
       t.baseTime = clamped;
+      t.pendingSeek = clamped;
     }
 
     this.emit('timeupdate');
@@ -298,7 +330,11 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ sampleRate: this.sampleRate });
+      // Music needs no low-latency output: larger device buffers ride out main-thread
+      // and audio-thread hiccups that would otherwise crackle.
+      const ctx = new AudioContext({ sampleRate: this.sampleRate, latencyHint: 'playback' });
+      this.ctx = ctx;
+      ctx.addEventListener('statechange', () => this.onContextState(ctx));
       this.gain = this.ctx.createGain();
       // WebKit routes system next/previous commands through a media element.
       // Feed it the actual, continuous mix so scheduled tracks share one clock and one output.
@@ -318,6 +354,54 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       this.syncVolume();
     }
     return this.ctx;
+  }
+
+  private clearContextStall() {
+    clearTimeout(this.contextStallTimer);
+    this.contextStallTimer = undefined;
+    this.contextStalled = false;
+  }
+
+  /**
+   * The system may suspend or (in WebKit) interrupt the context while we play, e.g.
+   * on an output device change or another app taking the audio session. Report it as
+   * buffering and try to resume; if it stays stalled past RESUME_TIMEOUT, continue natively.
+   */
+  private onContextState(ctx: AudioContext) {
+    if (this.ctx !== ctx) return;
+    if (ctx.state === 'running') {
+      clearTimeout(this.contextStallTimer);
+      this.contextStallTimer = undefined;
+      // Only a stall reported below ends here; the first start reports through didStart().
+      if (!this.contextStalled) return;
+      this.contextStalled = false;
+      if (this.playing && !this.native && this.current?.inWorklet && !this.current.underrun) {
+        this.emit('playing');
+      }
+    } else if (ctx.state !== 'closed' && this.playing && !this.native && !this.contextStalled) {
+      this.contextStalled = true;
+      this.emit('waiting');
+      void ctx.resume().catch(() => {});
+      const stalledTrack = this.current;
+      const revision = this.playRevision;
+      clearTimeout(this.contextStallTimer);
+      this.contextStallTimer = window.setTimeout(() => {
+        this.contextStallTimer = undefined;
+        if (
+          this.contextStalled &&
+          this.ctx === ctx &&
+          ctx.state !== 'running' &&
+          this.playing &&
+          !this.native &&
+          this.current === stalledTrack &&
+          this.playRevision === revision &&
+          stalledTrack
+        ) {
+          this.contextStalled = false;
+          this.continueNatively(stalledTrack);
+        }
+      }, RESUME_TIMEOUT);
+    }
   }
 
   private ensureWorklet(ctx: AudioContext): Promise<AudioWorkletNode> {
@@ -371,6 +455,10 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     if (msg.type === 'underrun') {
       if (t && msg.trackId === t.id && !t.underrun && this.playing) {
         t.underrun = true;
+        t.playedFrames = msg.playedFrames;
+        t.statusCtxTime = msg.contextTime;
+        // Everything the failed stream delivered has now been heard.
+        if (t.streamFailed) return this.continueNatively(t);
         this.emit('waiting');
       }
       return;
@@ -435,12 +523,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       },
       onError: (error: unknown) => {
         if (this.current !== t || !t.inWorklet) return;
-        // Post-startup stream failure: end track cleanly or surface error if playback had started.
-        if (error instanceof UnsupportedStreamError) {
-          this.nativeOnlyUrls.add(t.url);
-        }
-        t.endedInWorklet = true;
-        this.postWorklet({ type: 'endTrack', trackId: t.id });
+        this.markStreamFailed(t, error);
       },
       getQueuedFrames: () => t.queuedFrames,
     };
@@ -468,6 +551,12 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       },
       onError: (error: unknown) => {
         if (this.next !== next) return;
+        if (next.inWorklet) {
+          // Part of it is already queued behind the current track: play that, then go native.
+          next.preloadAttempts = 2;
+          this.markStreamFailed(next, error);
+          return;
+        }
         if (error instanceof UnsupportedStreamError) {
           this.nativeOnlyUrls.add(next.url);
           next.preloadAttempts = 2;
@@ -482,6 +571,25 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       },
       getQueuedFrames: () => next.queuedFrames,
     };
+  }
+
+  /**
+   * A stream already feeding the worklet failed after its own reconnect attempts.
+   * Its queued audio still plays; the worklet's underrun then hands the track to a
+   * media element at that exact position instead of cutting the track short.
+   */
+  private markStreamFailed(t: StreamTrack, error: unknown) {
+    if (error instanceof UnsupportedStreamError) this.nativeOnlyUrls.add(t.url);
+    t.streamFailed = true;
+    if (this.current === t && t.underrun && this.playing) this.continueNatively(t);
+  }
+
+  private continueNatively(t: StreamTrack) {
+    if (this.native || !this.playing || this.current !== t) return;
+    const position = this.currentTime;
+    this.startNative(t, this.playRevision, false, position).catch(() => {
+      /* The media element reports its own error events. */
+    });
   }
 
   private attachNextToWorklet() {
@@ -505,16 +613,26 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   async play() {
     if (this.native) return this.native.play();
     const t = this.current;
-    if (!t || this.playing) return;
+    if (!t) return;
+    if (this.playing) {
+      // Already playing on paper: if the system suspended or interrupted the context,
+      // this gesture is the chance to get it running again.
+      this.unlockFallbackInGesture();
+      if (this.ctx && this.ctx.state !== 'running') void this.ctx.resume().catch(() => {});
+      return;
+    }
     const revision = ++this.playRevision;
     this.playing = true;
     this.emit('play');
 
     if (this.nativeOnlyUrls.has(t.url)) {
+      const startAt = t.pendingSeek ?? t.baseTime;
+      t.pendingSeek = undefined;
       this.emit('waiting');
-      return this.startNative(t, revision, false);
+      return this.startNative(t, revision, false, startAt);
     }
 
+    this.unlockFallbackInGesture();
     if (!t.stream?.isReady) this.emit('waiting');
 
     try {
@@ -524,8 +642,11 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
       // Start streaming immediately in preload mode so initial chunks decode in
       // parallel with AudioContext unlock and AudioWorklet module registration.
-      if (!t.stream || t.stream.isFailed) {
+      // A stream that failed after reaching the worklet keeps its queued audio: resuming
+      // drains it and the underrun continues natively. Otherwise start a fresh stream.
+      if (!t.stream || (t.stream.isFailed && !t.inWorklet)) {
         t.stream?.abort();
+        if (t.baseTime > 0) t.pendingSeek ??= t.baseTime;
         t.inWorklet = false;
         t.endedInWorklet = false;
         t.playedFrames = 0;
@@ -552,6 +673,14 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       await t.stream.ready;
       if (revision !== this.playRevision || !this.playing || this.native) return;
 
+      if (t.pendingSeek !== undefined && !t.inWorklet) {
+        // A seek requested before the format was known: start from there.
+        const landed = t.stream.seek(t.pendingSeek);
+        t.baseTime = landed ?? 0;
+        t.bufferedSeconds = t.baseTime;
+      }
+      t.pendingSeek = undefined;
+
       if (!t.inWorklet) {
         this.postWorklet({ type: 'reset', minTrackId: t.id });
         t.inWorklet = true;
@@ -574,45 +703,83 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         (error instanceof TypeError && !(error instanceof AudioHttpError));
       if (error instanceof UnsupportedStreamError) {
         this.nativeOnlyUrls.add(t.url);
+      } else if (error instanceof ContextStalledError) {
+        console.warn('APlayer: Web Audio output did not start; playing this track natively.');
       }
 
-      return this.startNative(t, revision, rememberOnNativeSuccess);
+      return this.startNative(t, revision, rememberOnNativeSuccess, t.pendingSeek ?? t.baseTime);
     }
   }
 
-  private async startNative(t: StreamTrack, revision: number, markNativeOnPlay: boolean) {
+  private ensureFallback(): HTMLAudioElement {
+    if (!this.fallback) {
+      const audio = new Audio();
+      for (const event of this.mediaEvents) {
+        // AlbumAudio.set src already owns 'emptied'; ignore teardown events on the reused element.
+        if (event === 'emptied') continue;
+        audio.addEventListener(event, () => {
+          if (this.native !== audio) return;
+          if (event === 'playing' && this.fallbackMarkUrl) {
+            this.nativeOnlyUrls.add(this.fallbackMarkUrl);
+            this.fallbackMarkUrl = undefined;
+          }
+          if (event === 'play' || event === 'pause') {
+            const playing = event === 'play';
+            if (this.playing === playing) return;
+            this.playing = playing;
+          }
+          this.emit(event);
+          if (
+            event === 'playing' ||
+            event === 'seeked' ||
+            event === 'durationchange' ||
+            event === 'ratechange'
+          ) {
+            this.refreshNext();
+          }
+        });
+      }
+      this.fallback = audio;
+    }
+    return this.fallback;
+  }
+
+  /**
+   * Authorize the reusable fallback element synchronously inside a user gesture so
+   * an asynchronous fallback seconds later (e.g. after a stall or interrupted context)
+   * is not rejected by WebKit / iOS Safari autoplay policies.
+   */
+  private unlockFallbackInGesture() {
+    if (this.fallbackUnlocked || navigator.userActivation?.hasBeenActive === false) return;
+    this.ensureFallback().load();
+    this.fallbackUnlocked = true;
+  }
+
+  private async startNative(
+    t: StreamTrack,
+    revision: number,
+    markNativeOnPlay: boolean,
+    startAt = 0,
+  ) {
+    this.clearContextStall();
     t.stream?.abort();
     t.stream = undefined;
     t.inWorklet = false;
+    t.pendingSeek = undefined;
     this.postWorklet({ type: 'pause' });
     this.output?.pause();
 
-    const audio = new Audio();
-    this.native = audio;
-    for (const event of this.mediaEvents) {
-      audio.addEventListener(event, () => {
-        if (this.native !== audio) return;
-        if (event === 'playing' && markNativeOnPlay) {
-          this.nativeOnlyUrls.add(t.url);
-        }
-        if (event === 'play' || event === 'pause') {
-          const playing = event === 'play';
-          if (this.playing === playing) return;
-          this.playing = playing;
-        }
-        this.emit(event);
-        if (
-          event === 'playing' ||
-          event === 'seeked' ||
-          event === 'durationchange' ||
-          event === 'ratechange'
-        ) {
-          this.refreshNext();
-        }
-      });
-    }
-    this.syncVolume();
+    const audio = this.ensureFallback();
+    this.native = undefined;
+    this.fallbackMarkUrl = markNativeOnPlay ? t.url : undefined;
+    audio.pause();
+    audio.volume = this.level;
+    audio.muted = this.silent;
     audio.src = t.url;
+    // Before metadata this sets the default playback start position.
+    if (startAt > 0) audio.currentTime = startAt;
+    this.native = audio;
+    this.fallbackUnlocked = true;
     try {
       await audio.play();
     } catch (reason) {
@@ -632,7 +799,16 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     // After a user gesture, a slow audio device may take a while to open. Only a page
     // nobody has interacted with yet can be blocked, so only then give up waiting.
     if (navigator.userActivation?.hasBeenActive !== false) {
-      await ctx.resume();
+      let timer: number | undefined;
+      await Promise.race([
+        ctx.resume(),
+        new Promise((resolve) => {
+          timer = window.setTimeout(resolve, RESUME_TIMEOUT);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (ctx.state !== 'running' && revision === this.playRevision && this.playing) {
+        throw new ContextStalledError('AudioContext did not start');
+      }
       return;
     }
     let timer: number | undefined;
@@ -651,6 +827,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   pause() {
     ++this.playRevision;
+    this.clearContextStall();
     this.output?.pause();
     clearTimeout(this.preloadTimer);
     // Keep already-prebuffered successor intact across pauses to avoid redownloading;
@@ -757,6 +934,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private releaseNative() {
     const audio = this.native;
     this.native = undefined;
+    this.fallbackMarkUrl = undefined;
     if (audio) {
       audio.pause();
       audio.removeAttribute('src');
@@ -766,6 +944,14 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   destroy() {
     this.src = '';
+    this.clearContextStall();
+    if (this.fallback) {
+      this.fallback.pause();
+      this.fallback.removeAttribute('src');
+      this.fallback.load();
+      this.fallback = undefined;
+      this.fallbackUnlocked = false;
+    }
     this.postWorklet({ type: 'destroy' });
     this.worklet?.disconnect();
     this.worklet = undefined;

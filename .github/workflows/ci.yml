@@ -6,9 +6,14 @@ on:
   workflow_call:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  verify:
+  package:
     runs-on: ubuntu-latest
+    outputs:
+      playwright-version: ${{ steps.playwright.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -19,20 +24,68 @@ jobs:
       - name: Match release tag to package version
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - name: Read Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('./package.json').devDependencies['@playwright/test'].replace(/^[^0-9]*/, '')")" >> "$GITHUB_OUTPUT"
       - run: pnpm install --frozen-lockfile
       - run: pnpm run lint
       - run: pnpm run format:check
       - run: pnpm run test:unit
       - run: pnpm audit --audit-level=high
-      - run: pnpm exec playwright install --with-deps chromium firefox webkit
-      - name: Start audio output for headless browser tests
-        run: |
-          sudo apt-get install -y pulseaudio
-          pulseaudio --start --exit-idle-time=-1
-          pactl info
-      - run: pnpm run test:package release
+      - run: node scripts/test-package.ts release --no-browser
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package
           path: release/*.tgz
           if-no-files-found: error
+
+  browser:
+    needs: package
+    runs-on: ubuntu-latest
+    container:
+      # Pre-baked Chromium, Firefox, WebKit and all OS libraries; avoids apt mirror
+      # throttling and browser downloads on every run.
+      image: mcr.microsoft.com/playwright:v${{ needs.package.outputs.playwright-version }}-noble
+      options: --ipc=host
+    env:
+      # The container runs as root; Firefox refuses to start under a HOME owned by another user.
+      HOME: /root
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chromium
+            projects: --project=chromium --project=mobile-chromium
+          - browser: firefox
+            projects: --project=firefox
+          - browser: webkit
+            projects: --project=webkit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: release
+      - run: pnpm install --frozen-lockfile
+      - name: Start audio output for headless browser tests
+        run: |
+          find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+            -exec sed -i 's|http://azure\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' {} +
+          apt-get update
+          apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio -n -D --use-pid-file=no --exit-idle-time=-1 \
+            --load="module-native-protocol-unix socket=/tmp/pulse-native auth-anonymous=1" \
+            --load="module-null-sink sink_name=auto_null"
+          echo "PULSE_SERVER=unix:/tmp/pulse-native" >> "$GITHUB_ENV"
+          PULSE_SERVER=unix:/tmp/pulse-native pactl info
+      - name: Verify package in ${{ matrix.browser }}
+        run: |
+          shopt -s nullglob
+          tarballs=(release/*.tgz)
+          test "${#tarballs[@]}" -eq 1
+          node scripts/test-package.ts --tarball "${tarballs[0]}" -- ${{ matrix.projects }}

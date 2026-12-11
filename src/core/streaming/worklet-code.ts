@@ -5,10 +5,23 @@
  * Transferable MessagePort messages (no SharedArrayBuffer / COOP-COEP needed).
  * When a track's final sample is rendered, playback continues on the queued
  * successor's very first sample within the same 128-frame render quantum.
+ *
+ * Output (re)starts only once enough audio is queued: a short cushion after a
+ * reset (start, seek, manual switch) and a longer one after a real underrun, so
+ * a slow network yields one clean pause instead of a train of audible stutters.
+ * Track boundaries never wait: a queued successor plays on immediately.
  */
 export const STREAM_WORKLET_NAME = 'aplayer-stream-processor';
 
+/** Audio queued before output starts after a reset (start, seek, manual switch). */
+export const START_BUFFER_SECONDS = 0.25;
+/** Audio queued before output resumes after the queue ran dry mid-track. */
+export const REBUFFER_SECONDS = 1;
+
 export const STREAM_WORKLET_CODE = `
+const START_FRAMES = Math.ceil(${START_BUFFER_SECONDS} * sampleRate);
+const REBUFFER_FRAMES = Math.ceil(${REBUFFER_SECONDS} * sampleRate);
+
 class APlayerStreamProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -19,7 +32,20 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     this.droppedIds = new Set();
     this.wasUnderrun = false;
     this.quantaSinceStatus = 0;
+    // Hold output until the head track has this many frames queued (or is complete).
+    this.bufferFrames = START_FRAMES;
     this.port.onmessage = ({ data }) => this.onMessage(data);
+  }
+
+  hasEnoughBuffered() {
+    if (this.bufferFrames === 0) return true;
+    const head = this.tracks[0];
+    if (!head) return false;
+    if (head.ended || head.queuedFrames >= this.bufferFrames) {
+      this.bufferFrames = 0;
+      return true;
+    }
+    return false;
   }
 
   onMessage(msg) {
@@ -62,6 +88,7 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         this.droppedIds.clear();
         this.wasUnderrun = false;
         this.quantaSinceStatus = 0;
+        this.bufferFrames = START_FRAMES;
         break;
       case 'dropAfter': {
         const idx = this.tracks.findIndex((t) => t.id === msg.trackId);
@@ -106,9 +133,9 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     if (!this.playing) return true;
 
     let written = 0;
-    let underrun = false;
+    let underrun = !this.hasEnoughBuffered();
 
-    while (written < blockFrames) {
+    while (!underrun && written < blockFrames) {
       const track = this.tracks[0];
       if (!track) {
         underrun = written === 0;
@@ -129,6 +156,8 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
           });
           continue;
         }
+        // Ran dry mid-track: collect a larger cushion before sounding again.
+        this.bufferFrames = REBUFFER_FRAMES;
         underrun = true;
         break;
       }
@@ -155,9 +184,14 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     if (underrun && !this.wasUnderrun) {
       this.wasUnderrun = true;
       const active = this.tracks[0];
+      // After a reset, report minTrackId before the first chunk arrives so the main
+      // thread holds the clock and can hand off to native playback if the stream fails.
+      const trackId = active ? active.id : this.bufferFrames > 0 ? this.minTrackId : 0;
       this.port.postMessage({
         type: 'underrun',
-        trackId: active ? active.id : 0,
+        trackId,
+        playedFrames: active ? active.playedFrames : 0,
+        contextTime: currentTime,
       });
     } else if (!underrun && written > 0 && this.wasUnderrun) {
       this.wasUnderrun = false;

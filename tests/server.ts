@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { rate, wav } from './wav.ts';
 
 const nativeFixture = wav(0, rate * 2);
+// Only its bytes matter: tests compare the published blob: artwork with them.
+const artwork = Buffer.from('aplayer-test-artwork');
 const root = new URL(process.env.APLAYER_TEST_DIST || '../dist/', import.meta.url);
 const files = new Map([
   ['/aplayer.mjs', 'text/javascript'],
@@ -18,6 +20,10 @@ createServer(async (req, res) => {
     return res.end(
       '<!doctype html><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/APlayer.min.css"><div id="player"></div>',
     );
+  }
+  if (pathname === '/art.jpg') {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=3600' });
+    return res.end(artwork);
   }
   if (pathname === '/recover') {
     recovered.add(search);

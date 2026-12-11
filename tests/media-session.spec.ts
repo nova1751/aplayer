@@ -60,13 +60,36 @@ test('system metadata changes at the gapless boundary and controls use the playb
   expect(
     await page.evaluate(() => {
       const m = navigator.mediaSession.metadata!;
-      return [m.title, m.artist, m.album, m.artwork[0]?.src];
+      return [m.title, m.artist, m.album];
     }),
-  ).toEqual(['First', 'Artist', 'Record', 'http://127.0.0.1:4371/art.jpg']);
+  ).toEqual(['First', 'Artist', 'Record']);
+  // The cover is pinned as a blob: copy so the browser never re-downloads it mid-playback.
+  const firstArtwork = await page.evaluate(async () => {
+    for (;;) {
+      const src = navigator.mediaSession.metadata?.artwork[0]?.src ?? '';
+      if (src.startsWith('blob:')) {
+        const bytes = await (await fetch(src)).text();
+        return { src, bytes, title: navigator.mediaSession.metadata?.title };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  });
+  expect([firstArtwork.title, firstArtwork.bytes]).toEqual(['First', 'aplayer-test-artwork']);
   // Both recordings fit inside the prefetch window. The displayed title follows the audible track.
   await expect
     .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
     .toBe('Second');
+  // The previous track's copy is revoked once its metadata is replaced.
+  expect(
+    await page.evaluate(
+      (src) =>
+        fetch(src).then(
+          () => 'readable',
+          () => 'revoked',
+        ),
+      firstArtwork.src,
+    ),
+  ).toBe('revoked');
   const result = await page.evaluate(() => {
     const p = window.player;
     const { handlers, positions } = window.sessionProbe;

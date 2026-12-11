@@ -49,7 +49,10 @@ export interface SeekTarget {
   byteOffset: number;
   /** Exact target sample index (after trimStart) requested by the caller. */
   targetSample: number;
-  /** Source sample index (after trimStart) corresponding to byteOffset. */
+  /**
+   * Source sample index (after trimStart) corresponding to byteOffset. Negative
+   * when byteOffset lies inside the priming region that must still be trimmed.
+   */
   streamSample: number;
 }
 

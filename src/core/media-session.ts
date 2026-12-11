@@ -10,18 +10,62 @@ const playing = new Set<APlayer>();
 type AudioSession = { type: string };
 let changedCategory: AudioSession | undefined;
 
+// Chromium downloads the artwork again each time the page turns audible after a silence,
+// such as every rebuffer on a slow link, and that download competes with the audio stream.
+// A blob: copy of the cover is fetched once per track and published instead of the URL;
+// the URL itself is only published when no copy can be made (e.g. the host lacks CORS).
+let pinned: { controller: AbortController; url?: string } | undefined;
+
+function releaseArtwork() {
+  if (!pinned) return;
+  pinned.controller.abort();
+  if (pinned.url) URL.revokeObjectURL(pinned.url);
+  pinned = undefined;
+}
+
+function pinArtwork(
+  session: MediaSession,
+  track: NormalizedTrack,
+  info: MediaMetadataInit,
+  src: string,
+) {
+  const entry: NonNullable<typeof pinned> = { controller: new AbortController() };
+  pinned = entry;
+  const publish = (image: MediaImage) => {
+    if (pinned === entry && publishedTrack === track) {
+      session.metadata = new MediaMetadata({ ...info, artwork: [image] });
+    }
+  };
+  fetch(src, { signal: entry.controller.signal, priority: 'low' })
+    .then((response) => {
+      if (!response.ok) throw new Error(`Artwork HTTP ${response.status}`);
+      return response.blob();
+    })
+    .then((blob) => {
+      if (pinned !== entry) return;
+      entry.url = URL.createObjectURL(blob);
+      publish(
+        blob.type.startsWith('image/') ? { src: entry.url, type: blob.type } : { src: entry.url },
+      );
+    })
+    .catch(() => publish({ src }));
+}
+
 function updateMetadata(session: MediaSession, track: NormalizedTrack) {
   if (publishedTrack === track || typeof MediaMetadata === 'undefined') return;
+  releaseArtwork();
   const info: MediaMetadataInit = { title: track.name, artist: track.artist, album: track.album };
-  if (track.cover) {
-    try {
-      info.artwork = [{ src: new URL(track.cover, document.baseURI).href }];
-    } catch {
-      // A malformed artwork URL should not hide the track title.
-    }
+  let src: string | undefined;
+  try {
+    if (track.cover) src = new URL(track.cover, document.baseURI).href;
+  } catch {
+    // A malformed artwork URL should not hide the track title.
   }
+  const pin = !!src && /^https?:/i.test(src) && typeof URL.createObjectURL === 'function';
+  if (src && !pin) info.artwork = [{ src }];
   session.metadata = new MediaMetadata(info);
   publishedTrack = track;
+  if (src && pin) pinArtwork(session, track, info, src);
 }
 
 function syncClock(player: APlayer) {
@@ -113,6 +157,7 @@ function relinquish(player: APlayer, clear: boolean) {
 
   owner = undefined;
   publishedTrack = null;
+  releaseArtwork();
   const session = navigator.mediaSession;
   bindActions(session, false);
   session.playbackState = 'none';

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
 import { rate, wav } from './wav.ts';
@@ -517,4 +518,313 @@ test('compressed FLAC tracks stream progressively through WebCodecs AudioDecoder
   expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-flac/track-0.flac');
   await expect(root.locator('.aplayer-title')).toHaveText('FLAC 2', { timeout: 5000 });
   expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-flac/track-1.flac');
+});
+
+test('the MP3 decoder delay is measured per engine', async ({ page, browserName }) => {
+  await page.goto('/');
+  const { build } = await import('esbuild');
+  const bundle = await build({
+    entryPoints: [
+      fileURLToPath(new URL('../src/core/streaming/mp3-decoder-delay.ts', import.meta.url)),
+    ],
+    bundle: true,
+    format: 'iife',
+    globalName: 'mp3Delay',
+    write: false,
+  });
+  await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+  const delay = await page.evaluate(() =>
+    typeof AudioDecoder === 'function'
+      ? (
+          window as Window & { mp3Delay: { mp3DecoderDelay(): Promise<number> } }
+        ).mp3Delay.mp3DecoderDelay()
+      : null,
+  );
+  test.skip(delay === null, 'WebCodecs is unavailable');
+  // FFmpeg-based decoders emit the 529-sample synthesis delay; Apple's decoder removes it.
+  expect(delay).toBe(browserName === 'webkit' ? 0 : 529);
+});
+
+for (const server of [
+  { name: 'advertises Range', advertise: true, honor: true },
+  // Common on CDNs (NetEase's included): a plain GET omits Accept-Ranges, Range still works.
+  { name: 'serves Range without advertising it', advertise: false, honor: true },
+  { name: 'ignores Range', advertise: false, honor: false },
+]) {
+  test(`a dropped connection mid-track resumes from the exact byte when the server ${server.name}`, async ({
+    page,
+  }) => {
+    const album = await testAlbum(page, [rate * 2, rate * 2]);
+    await page.evaluate(({ advertise, honor }) => {
+      const ranges: string[] = [];
+      const original = window.fetch;
+      window.fetch = async (input, init) => {
+        if (!String(input).endsWith('track-0.wav')) return original(input, init);
+        const range = new Headers(init?.headers).get('range');
+        const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
+        if (range) {
+          ranges.push(range);
+          const start = Number(/bytes=(\d+)-/.exec(range)![1]);
+          if (honor) {
+            return new Response(bytes.subarray(start), {
+              status: 206,
+              headers: {
+                'Content-Type': 'audio/wav',
+                'Content-Range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+              },
+            });
+          }
+          return new Response(bytes, { headers: { 'Content-Type': 'audio/wav' } });
+        }
+        // Half a second of audio, then the connection drops.
+        const headers: Record<string, string> = {
+          'Content-Type': 'audio/wav',
+          'Content-Length': String(bytes.length),
+        };
+        if (advertise) headers['Accept-Ranges'] = 'bytes';
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes.subarray(0, 44 + 44100));
+              setTimeout(() => controller.error(new TypeError('network error')), 300);
+            },
+          }),
+          { headers },
+        );
+      };
+      const times: number[] = [];
+      window.player.on('playing', () => times.length || times.push(performance.now()));
+      window.player.on('listswitch', () => times.push(performance.now()));
+      Object.assign(window, { ranges, times });
+    }, server);
+    await album.locator('.aplayer-button').click();
+    await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+    const { ranges, played } = await page.evaluate(() => {
+      const { ranges, times } = window;
+      return { ranges, played: (times.at(-1)! - times[0]!) / 1000 };
+    });
+    // An unknown server is probed with Range too; one that ignores it is read past the gap.
+    expect(ranges).toEqual([`bytes=${44 + 44100}-`]);
+    // The whole two-second track played; before, it ended where the connection dropped.
+    expect(played).toBeGreaterThan(1.8);
+  });
+}
+
+test('a successor that fails after joining the queue plays what it has, then continues natively', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const p = window.player;
+    // The test server serves this file natively with Range support.
+    p.list.audios[1]!.url = '/native-fallback.wav';
+    let calls = 0;
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith('/native-fallback.wav')) return original(input, init);
+      if (calls++ > 0) throw new TypeError('offline');
+      const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes.subarray(0, 44 + 0.75 * 88200));
+            setTimeout(() => controller.error(new TypeError('network error')), 200);
+          },
+        }),
+        { headers: { 'Content-Type': 'audio/wav', 'Accept-Ranges': 'bytes' } },
+      );
+    };
+    p.on('playing', () => {
+      // Only the media element resolves the configured relative URL to an absolute one.
+      if (p.list.index === 1 && p.audio.currentSrc.startsWith('http')) {
+        Object.assign(window, { nativeFrom: p.audio.currentTime });
+      }
+    });
+  });
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => 'nativeFrom' in window, undefined, { timeout: 15000 });
+  const nativeFrom = await page.evaluate(() => window.nativeFrom!);
+  // It picks up where the queued audio ran out instead of stalling or restarting.
+  expect(nativeFrom).toBeGreaterThan(0.6);
+  expect(nativeFrom).toBeLessThan(1.2);
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+});
+
+test('a position set before the first play is where playback starts', async ({ page }) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const times: number[] = [];
+    window.player.on('playing', () => times.length || times.push(performance.now()));
+    window.player.on('listswitch', () => times.push(performance.now()));
+    Object.assign(window, { times });
+    window.player.audio.currentTime = 1.2;
+  });
+  await album.locator('.aplayer-button').click();
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2');
+  const played = await page.evaluate(() => {
+    const { times } = window;
+    return (times.at(-1)! - times[0]!) / 1000;
+  });
+  // 0.8 s remain; before, the whole two-second track played under a clock reading 1.2 s.
+  expect(played).toBeLessThan(1.5);
+});
+
+test('seeking to the exact end of a playing track advances instead of hanging', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  await page.evaluate(() => window.player.seek(window.player.duration));
+  await expect(album.locator('.aplayer-title')).toHaveText('Track 2', { timeout: 5000 });
+});
+
+test('a seek whose stream fails before filling the start buffer hands off natively', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const p = window.player;
+    p.list.audios[0]!.url = '/native-fallback.wav';
+    p.list.switch(0);
+    let rangeCalls = 0;
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith('/native-fallback.wav')) return original(input, init);
+      const range = new Headers(init?.headers).get('range');
+      if (!range) return original(input, init);
+      if (rangeCalls++ > 0) throw new TypeError('offline');
+      const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
+      const start = Number(/bytes=(\d+)-/.exec(range)![1]);
+      // Deliver only 0.1 s (< 0.25 s START_BUFFER_SECONDS) and drop the stream.
+      const slice = bytes.subarray(start, Math.min(bytes.length, start + Math.floor(0.1 * 88200)));
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(slice);
+            setTimeout(() => controller.error(new TypeError('network error')), 100);
+          },
+        }),
+        {
+          status: 206,
+          headers: {
+            'Content-Type': 'audio/wav',
+            'Content-Range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+          },
+        },
+      );
+    };
+    p.on('playing', () => {
+      if (p.list.index === 0 && p.audio.currentSrc.startsWith('http')) {
+        Object.assign(window, { nativeFrom: p.audio.currentTime });
+      }
+    });
+  });
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  await page.evaluate(() => window.player.seek(1.0));
+  await page.waitForFunction(() => 'nativeFrom' in window, undefined, { timeout: 15000 });
+  const nativeFrom = await page.evaluate(() => window.nativeFrom!);
+  expect(nativeFrom).toBeGreaterThan(0.8);
+  expect(nativeFrom).toBeLessThan(1.4);
+});
+
+test('a position set before play is respected when a track is already known to be native-only', async ({
+  page,
+}) => {
+  const album = await testAlbum(page, [rate * 2, rate * 2]);
+  await page.evaluate(() => {
+    const p = window.player;
+    const url = new URL('/native-fallback.wav', location.href);
+    url.hostname = 'localhost';
+    p.list.audios[0]!.url = url.href;
+    p.list.switch(0);
+  });
+  // First play marks the cross-origin URL as native-only.
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  // Switch away and back, then set currentTime before playing again.
+  await page.evaluate(() => {
+    const p = window.player;
+    p.pause();
+    p.list.switch(1);
+    p.list.switch(0);
+    p.audio.currentTime = 1.2;
+    p.on('playing', () => {
+      if (p.list.index === 0) Object.assign(window, { nativeFrom: p.audio.currentTime });
+    });
+  });
+  await album.locator('.aplayer-button').click();
+  await page.waitForFunction(() => 'nativeFrom' in window, undefined, { timeout: 10000 });
+  const nativeFrom = await page.evaluate(() => window.nativeFrom!);
+  expect(nativeFrom).toBeGreaterThan(1.0);
+});
+
+test('LAME MP3 tracks stream gaplessly through WebCodecs AudioDecoder', async ({ page }) => {
+  await page.goto('/');
+  const supported = await page.evaluate(async () => {
+    if (typeof AudioDecoder !== 'function') return false;
+    const res = await AudioDecoder.isConfigSupported({
+      codec: 'mp3',
+      sampleRate: 44100,
+      numberOfChannels: 1,
+    });
+    return !!res.supported;
+  });
+  test.skip(!supported, 'WebCodecs MP3 decoder not available');
+
+  const buildLameMp3 = (audioFrames: number, delay: number, padding: number) => {
+    const frameLen = 417; // MPEG-1 Layer III mono 44.1 kHz 128 kbps
+    const xing = new Uint8Array(frameLen);
+    xing.set([0xff, 0xfb, 0x90, 0xc0]);
+    const off = 21;
+    xing.set([0x58, 0x69, 0x6e, 0x67], off); // 'Xing'
+    const view = new DataView(xing.buffer);
+    view.setUint32(off + 4, 0x03, false); // frames + bytes
+    view.setUint32(off + 8, audioFrames, false);
+    view.setUint32(off + 12, audioFrames * frameLen, false);
+    const lameOff = off + 16;
+    xing.set([0x4c, 0x41, 0x4d, 0x45, 0x33, 0x2e, 0x31, 0x30, 0x30], lameOff);
+    xing[lameOff + 21] = (delay >> 4) & 0xff;
+    xing[lameOff + 22] = ((delay & 0x0f) << 4) | ((padding >> 8) & 0x0f);
+    xing[lameOff + 23] = padding & 0xff;
+
+    const audio = new Uint8Array(frameLen);
+    audio.set([0xff, 0xfb, 0x90, 0xc0]);
+    const out = new Uint8Array((1 + audioFrames) * frameLen);
+    out.set(xing, 0);
+    for (let i = 0; i < audioFrames; i++) out.set(audio, (1 + i) * frameLen);
+    return Buffer.from(out);
+  };
+
+  // 25 frames @ 1152 samples minus 576 delay and 1100 padding = 27124 samples (~0.615 s)
+  const mp3 = buildLameMp3(25, 576, 1100);
+  await page.route('**/test-mp3/track-0.mp3', (route) =>
+    route.fulfill({ body: mp3, contentType: 'audio/mpeg' }),
+  );
+  await page.route('**/test-mp3/track-1.mp3', (route) =>
+    route.fulfill({ body: mp3, contentType: 'audio/mpeg' }),
+  );
+
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      preload: 'none',
+      audio: [
+        { name: 'MP3 1', url: '/test-mp3/track-0.mp3' },
+        { name: 'MP3 2', url: '/test-mp3/track-1.mp3' },
+      ],
+    });
+    Object.assign(window, { player });
+  });
+
+  const root = page.locator('#player');
+  await root.locator('.aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.05);
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-mp3/track-0.mp3');
+  await expect(root.locator('.aplayer-title')).toHaveText('MP3 2', { timeout: 5000 });
+  expect(await page.evaluate(() => window.player.audio.currentSrc)).toBe('/test-mp3/track-1.mp3');
 });

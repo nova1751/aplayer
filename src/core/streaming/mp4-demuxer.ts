@@ -60,6 +60,54 @@ function findBox(buf: Uint8Array, start: number, end: number, type: string): Box
   return iterBoxes(buf, start, end).find((b) => b.type === type);
 }
 
+interface GaplessInfo {
+  priming: number;
+  padding: number;
+  validFrames: number;
+}
+
+/**
+ * Read iTunes gapless metadata (`moov/udta/meta/ilst/----` named `iTunSMPB`).
+ * iTunes, Apple's encoders and many taggers record encoder priming and padding
+ * only here, without an edit list.
+ */
+export function parseITunSMPB(
+  buf: Uint8Array,
+  moovStart: number,
+  moovEnd: number,
+): GaplessInfo | undefined {
+  const udta = findBox(buf, moovStart, moovEnd, 'udta');
+  const meta = udta && findBox(buf, udta.start + udta.headerSize, udta.end, 'meta');
+  if (!meta) return;
+  const body = meta.start + meta.headerSize;
+  // ISO `meta` is a FullBox (4 bytes version/flags); QuickTime `meta` is not.
+  const ilst = findBox(buf, body + 4, meta.end, 'ilst') ?? findBox(buf, body, meta.end, 'ilst');
+  if (!ilst) return;
+  const text = (from: number, to: number) => {
+    if (from >= to || to - from > 256) return '';
+    let out = '';
+    for (let i = from; i < to; i++) out += String.fromCharCode(buf[i]);
+    return out;
+  };
+  for (const item of iterBoxes(buf, ilst.start + ilst.headerSize, ilst.end)) {
+    if (item.type !== '----') continue;
+    const children = iterBoxes(buf, item.start + item.headerSize, item.end);
+    const name = children.find((b) => b.type === 'name');
+    const data = children.find((b) => b.type === 'data');
+    if (!name || !data) continue;
+    if (text(name.start + name.headerSize + 4, name.end) !== 'iTunSMPB') continue;
+    // `data`: 4 bytes type + 4 bytes locale, then " 00000000 PRIMING PADDING VALIDCOUNT ...".
+    const fields = text(data.start + data.headerSize + 8, data.end)
+      .trim()
+      .split(/\s+/);
+    const priming = Number.parseInt(fields[1] ?? '', 16);
+    const padding = Number.parseInt(fields[2] ?? '', 16);
+    const validFrames = Number.parseInt(fields[3] ?? '', 16);
+    if (![priming, padding, validFrames].every((n) => Number.isFinite(n) && n >= 0)) return;
+    return { priming, padding, validFrames };
+  }
+}
+
 function parseEsds(buf: Uint8Array, start: number, end: number) {
   // FullBox: 4 bytes version/flags
   let pos = start + 4;
@@ -219,7 +267,9 @@ export class Mp4Demuxer implements StreamDemuxer {
       fmt.duration ? Math.min(targetSeconds, fmt.duration) : targetSeconds,
     );
     const targetSample = Math.round(clampedSec * fmt.sampleRate);
-    const targetMediaTime = Math.round(clampedSec * this.timescale) + fmt.trimStart;
+    // `trimStart` counts decoded frames; sample tables count media timescale units.
+    const trimMedia = (fmt.trimStart * this.timescale) / fmt.sampleRate;
+    const targetMediaTime = Math.round(clampedSec * this.timescale + trimMedia);
 
     // Binary search for the sample containing targetMediaTime.
     let lo = 0;
@@ -232,8 +282,9 @@ export class Mp4Demuxer implements StreamDemuxer {
 
     // Step back 1 sample for AAC priming (MDCT overlap) so first audible frame has clean history.
     const startIdx = fmt.codec === 'aac' && lo > 0 ? lo - 1 : lo;
-    const streamMediaSample = Math.max(0, table.sampleTimes[startIdx] - fmt.trimStart);
-    const streamSample = Math.round((streamMediaSample * fmt.sampleRate) / this.timescale);
+    // Negative inside the priming region: the decoder output still has to drop it.
+    const streamSample =
+      Math.round((table.sampleTimes[startIdx] * fmt.sampleRate) / this.timescale) - fmt.trimStart;
     return {
       byteOffset: table.offsets[startIdx],
       targetSample,
@@ -460,6 +511,17 @@ export class Mp4Demuxer implements StreamDemuxer {
         }
       } else {
         totalFrames = Math.max(0, Math.round((mediaDuration * sampleRate) / timescale) - trimStart);
+      }
+
+      // Without an edit list, fall back to iTunes gapless metadata (AAC / MP3 in MP4).
+      if (trimStart === 0 && trimEnd === 0 && codec !== 'opus' && codec !== 'flac') {
+        const smpb = parseITunSMPB(buf, start, end);
+        const decodedFrames = Math.round((mediaDuration * sampleRate) / timescale);
+        if (smpb && smpb.validFrames > 0 && smpb.priming + smpb.validFrames <= decodedFrames) {
+          trimStart = smpb.priming;
+          trimEnd = decodedFrames - smpb.priming - smpb.validFrames;
+          totalFrames = smpb.validFrames;
+        }
       }
 
       this.timescale = timescale;
