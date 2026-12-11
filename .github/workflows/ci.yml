@@ -47,9 +47,10 @@ jobs:
       # throttling and browser downloads on every run.
       image: mcr.microsoft.com/playwright:v${{ needs.package.outputs.playwright-version }}-noble
       options: --ipc=host
-    env:
-      # The container runs as root; Firefox refuses to start under a HOME owned by another user.
-      HOME: /root
+    defaults:
+      run:
+        # Container jobs default to sh.
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +85,9 @@ jobs:
           echo "PULSE_SERVER=unix:/tmp/pulse-native" >> "$GITHUB_ENV"
           PULSE_SERVER=unix:/tmp/pulse-native pactl info
       - name: Verify package in ${{ matrix.browser }}
+        env:
+          # The container runs as root; Firefox refuses to start under a HOME owned by another user.
+          HOME: /root
         run: |
           shopt -s nullglob
           tarballs=(release/*.tgz)
