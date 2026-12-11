@@ -92,10 +92,11 @@ new APlayer({
 
 Keep in mind:
 
-- Gapless mode streams WAV, FLAC, MP3 and M4A/MP4 (AAC/FLAC/Opus) progressively, starting playback as soon as the first audio frames decode rather than waiting for the entire file. It supports HTTP `Range` seeking and watermarked backpressure buffering.
-- The next track starts pre-buffering its leading seconds in the final 30 seconds (or immediately for shorter tracks). A transient network failure is retried once. Cross-origin sources must allow CORS.
-- Silence in the files is preserved. Encoder priming/padding metadata in MP3 (Xing/LAME) and M4A (`elst`) is trimmed automatically for clean seams.
-- If a source is unsupported for streaming decode, lacks CORS headers, or stalls for four seconds before startup, playback falls back to native `<audio>` streaming and remembers native-only sources to avoid duplicate requests.
+- Gapless mode streams WAV, FLAC, MP3 and M4A/MP4 (AAC/FLAC/Opus) progressively, starting playback as soon as the first audio frames decode. Downloads follow buffer watermarks; when the network falls behind, playback waits for about a second of audio before continuing rather than stuttering.
+- Cross-origin sources must allow CORS. Seeking uses HTTP `Range` requests, also tried when a server does not advertise `Accept-Ranges`; servers without Range support are read from already downloaded data or from the start. Constant-bitrate MP3 seeks land on the exact frame. A connection dropped mid-track resumes from the byte it lost, up to three times.
+- The next track starts pre-buffering its leading seconds in the final 30 seconds (or immediately for shorter tracks). A transient network failure is retried once.
+- Encoder priming and padding are trimmed so tracks join sample-accurately: MP3 reads Xing/LAME metadata and compensates for the browser decoder's own delay (measured at runtime); M4A reads `elst` or `iTunSMPB`. Silence in the files is preserved; files encoded without padding metadata can end with a few tens of milliseconds of extra silence.
+- Playback continues from the current position in a native `<audio>` element when a source cannot be stream-decoded, nothing arrives for four seconds at startup, a download fails mid-track, or the system suspends audio output for more than three seconds. Sources that cannot be stream-decoded are remembered and play natively from then on.
 
 ## Options
 
@@ -137,6 +138,8 @@ Track fields:
 Browsers with Media Session support can show the current track in Control Center or on the lock screen. Media keys use the same play, pause and playlist actions as the page. Supported systems can also seek, rewind and fast-forward. Preloading leaves the current track on screen until the transition. The timeline stops while paused or buffering.
 
 When several players share a page, the most recent one to start playback owns the controls. Set `mediaSession: false` if the page already manages its media session.
+
+Each cover is downloaded once and handed to the system as a local copy, so the browser does not fetch it again whenever playback resumes after buffering, which would compete with the audio download. Cross-origin covers need CORS for this; without it the cover URL is used directly and the console shows a CORS message, with no effect on display or playback.
 
 ## API
 
@@ -198,9 +201,9 @@ pnpm exec playwright install --with-deps chromium firefox webkit
 | `pnpm test` | Unit tests plus Chromium, Firefox and WebKit tests for gapless playback, lyrics, keyboard use, mounting and unmounting, and axe checks |
 | `pnpm run test:package` | Pack, install the tarball offline in a temporary project, check type entry points and test the installed package |
 
-The audio tests cut one recording into three tracks and compare the player's output with the full recording frame by frame. Headless Linux needs a virtual audio output; CI uses PulseAudio.
+The audio tests cut one recording into three tracks and compare the player's output with the full recording frame by frame. Headless Linux needs a virtual audio output. CI tests each browser in parallel in the official Playwright container with a PulseAudio virtual sink; a failing browser test is retried once and reported as flaky. Commits that only change Markdown docs do not trigger CI.
 
-**Releasing:** bump the version in `package.json` and push to `main`, then push a matching `v*` tag. Once CI passes, it creates a GitHub Release draft with the tarball attached. Publishing the draft runs [`publish.yml`](https://github.com/nova1751/aplayer/blob/main/.github/workflows/publish.yml), which publishes to npm through OIDC.
+**Releasing:** bump the version in `package.json` and push to `main`, then push a matching `v*` tag. The tag runs the full test suite and then creates a GitHub Release draft with the tarball attached. Publishing the draft runs [`publish.yml`](https://github.com/nova1751/aplayer/blob/main/.github/workflows/publish.yml), which rebuilds the package, checks it is byte-identical to the draft's attachment, and publishes it to npm through OIDC with provenance. If publishing fails on a transient outage of an external service, rerun the failed job; an already published version is skipped, never published twice.
 
 </details>
 
