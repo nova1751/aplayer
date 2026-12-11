@@ -541,8 +541,9 @@ test('the MP3 decoder delay is measured per engine', async ({ page, browserName 
       : null,
   );
   test.skip(delay === null, 'WebCodecs is unavailable');
-  // FFmpeg-based decoders emit the 529-sample synthesis delay; Apple's decoder removes it.
-  expect(delay).toBe(browserName === 'webkit' ? 0 : 529);
+  // FFmpeg- and GStreamer-based decoders (Chromium, Firefox, WebKit on Linux) emit the
+  // 529-sample synthesis delay; Apple's decoder (WebKit on macOS) removes it.
+  expect(delay).toBe(browserName === 'webkit' && process.platform === 'darwin' ? 0 : 529);
 });
 
 for (const server of [
