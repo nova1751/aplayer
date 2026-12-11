@@ -31,9 +31,11 @@ export class WavDemuxer implements StreamDemuxer {
     blockAlign: number;
     bitsPerSample: number;
     isFloat: boolean;
+    channelMask?: number;
   } | null = null;
   private riffHeaderParsed = false;
   private riffSize = 0;
+  private streamingPlaceholder = false;
   private skipBytes = 0;
 
   private readonly contentLength?: number;
@@ -106,7 +108,7 @@ export class WavDemuxer implements StreamDemuxer {
     this.inData = true;
     this.sampleCursor = target.streamSample;
     this.fileCursor = target.byteOffset;
-    if (fmt.dataSize !== undefined) {
+    if (fmt.dataSize !== undefined && !this.streamingPlaceholder) {
       const consumed = target.byteOffset - fmt.dataOffset;
       this.dataBytesRemaining = Math.max(0, fmt.dataSize - consumed);
     } else {
@@ -157,7 +159,9 @@ export class WavDemuxer implements StreamDemuxer {
         const byteRate = view.getUint32(16, true);
         const blockAlign = view.getUint16(20, true);
         const bitsPerSample = view.getUint16(22, true);
+        let channelMask: number | undefined;
         if (tag === 0xfffe && size >= 40) {
+          channelMask = view.getUint32(28, true) || undefined;
           tag = view.getUint16(32, true);
         }
         if ((tag !== 1 && tag !== 3) || channels < 1 || channels > 8 || sampleRate < 8000) {
@@ -171,7 +175,15 @@ export class WavDemuxer implements StreamDemuxer {
         ) {
           throw new Error(`Unsupported WAV PCM layout (${bitsPerSample}-bit)`);
         }
-        this.fmtParsed = { channels, sampleRate, byteRate, blockAlign, bitsPerSample, isFloat };
+        this.fmtParsed = {
+          channels,
+          sampleRate,
+          byteRate,
+          blockAlign,
+          bitsPerSample,
+          isFloat,
+          channelMask,
+        };
         const padded = size + (size & 1);
         if (this.buf.byteLength >= 8 + padded) {
           this.consume(8 + padded);
@@ -191,6 +203,7 @@ export class WavDemuxer implements StreamDemuxer {
         const streamingPlaceholder =
           size === 0xffffffff ||
           (size === 0 && (this.riffSize === 0 || this.riffSize === 0xffffffff));
+        this.streamingPlaceholder = streamingPlaceholder;
         let dataSize: number | undefined;
         if (!streamingPlaceholder) {
           dataSize = size;
@@ -201,7 +214,9 @@ export class WavDemuxer implements StreamDemuxer {
           dataSize !== undefined ? Math.floor(dataSize / this.fmtParsed.blockAlign) : undefined;
         const duration =
           totalFrames !== undefined ? totalFrames / this.fmtParsed.sampleRate : undefined;
-        this.dataBytesRemaining = dataSize ?? Number.POSITIVE_INFINITY;
+        // Never cap streaming placeholder WAVs by an external Content-Length hint;
+        // let the stream drain until actual EOF so transparent decompression cannot truncate PCM.
+        this.dataBytesRemaining = streamingPlaceholder ? Number.POSITIVE_INFINITY : size;
         this.format = {
           codec: 'pcm',
           sampleRate: this.fmtParsed.sampleRate,
@@ -217,6 +232,9 @@ export class WavDemuxer implements StreamDemuxer {
             bitsPerSample: this.fmtParsed.bitsPerSample,
             isFloat: this.fmtParsed.isFloat,
             blockAlign: this.fmtParsed.blockAlign,
+            ...(this.fmtParsed.channelMask !== undefined
+              ? { channelMask: this.fmtParsed.channelMask }
+              : {}),
           },
         };
         this.inData = true;

@@ -4,6 +4,8 @@ export interface PcmFormat {
   bitsPerSample: number;
   isFloat: boolean;
   blockAlign: number;
+  /** Optional WAVE_FORMAT_EXTENSIBLE speaker bitmask (`dwChannelMask`). */
+  channelMask?: number;
 }
 
 export interface AudioFormat {

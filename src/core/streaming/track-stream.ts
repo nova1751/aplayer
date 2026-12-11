@@ -1,6 +1,8 @@
 import { type ContainerKind, createDemuxer, detectContainer } from './demuxer';
+import { downmixToStereo } from './downmix';
 import { mp3DecoderDelay } from './mp3-decoder-delay';
 import { StreamingResampler } from './resampler';
+import { type ActiveDownloadHandle, type CachePin, SongCache } from './song-cache';
 import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 import { decodePcmPacket } from './wav-demuxer';
 
@@ -38,8 +40,12 @@ export interface TrackStreamCallbacks {
   onProgress: (bufferedSeconds: number) => void;
   onEnd: () => void;
   onError: (error: unknown) => void;
+  /** Called when a server-side version change discards prior PCM and restarts at `time` seconds. */
+  onReset?: (time: number) => void;
   /** Current number of frames already queued in the AudioWorklet for this track. */
   getQueuedFrames: () => number;
+  /** Current audible playback position in seconds (used when re-seeking after a version change). */
+  getPlaybackTime?: () => number;
 }
 
 const STARTUP_STALL_MS = 4000;
@@ -47,8 +53,9 @@ const STREAM_STALL_MS = 12000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
 const HIGH_WATER_SECONDS = 6;
 const LOW_WATER_SECONDS = 2.5;
-const MAX_LOCAL_CACHE_BYTES = 24 * 1024 * 1024;
-/** Upper bound on unread raw bytes buffered ahead of the decoder when caching is disabled. */
+/** Files up to this size download eagerly into the sparse LRU cache so seeks hit RAM immediately. */
+const EAGER_CACHE_BYTES = 24 * 1024 * 1024;
+/** Upper bound on unread raw bytes buffered ahead of the decoder for very large files. */
 const MAX_UNCACHED_AHEAD_BYTES = 2 * 1024 * 1024;
 /** Minimum buffered seconds ahead of a seek target before using the short cached-seek cushion. */
 const CACHED_SEEK_MIN_AHEAD_SECONDS = 1.5;
@@ -145,7 +152,11 @@ export class TrackStream {
   private resampler: StreamingResampler | null = null;
   private format: AudioFormat | null = null;
 
-  private contentLength?: number;
+  /** Confirmed uncompressed representation length (from 206 Content-Range, identity 200, or EOF). */
+  private confirmedLength?: number;
+  /** Unconfirmed wire Content-Length from a 200 response without explicit Content-Encoding. */
+  private wireContentLength?: number;
+  private transparentCompression = false;
   private contentType = '';
   /** Final CDN URL after an initial HTTP redirect, reused for Range requests to skip 302s. */
   private resolvedUrl?: string;
@@ -156,13 +167,22 @@ export class TrackStream {
    * to support it (which would re-download the file from byte 0 each time).
    */
   private acceptRanges?: boolean;
-  private cacheEnabled = true;
-  private cacheChunks: Uint8Array[] = [];
-  private cacheStartOffset = 0;
-  private cacheEndOffset = 0;
-  private cacheComplete = false;
+  private readonly cache: SongCache;
+  private readonly cacheKey: string;
+  private cacheVersion = 0;
+  private cachePin?: CachePin;
+  private cacheUnsubscribe?: () => void;
+  private downloadHandle?: ActiveDownloadHandle;
+  private overflowPart?: { start: number; bytes: Uint8Array };
+  private downloadActive = false;
+  private downloadPosition = 0;
+  private downloadReachedEof = false;
+  private downloadEofOffset = 0;
   private downloadError?: unknown;
+  private tailTransportError?: unknown;
   private decodeOffset = 0;
+  private pendingVersionReseek?: number;
+  private emittedToCallback = false;
 
   private prebuffer: Float32Array[][] = [];
   private prebufferedFrames = 0;
@@ -188,8 +208,11 @@ export class TrackStream {
     mode: 'active' | 'preload',
     callbacks: TrackStreamCallbacks,
     foreground = mode === 'active',
+    sharedCache?: SongCache,
   ) {
     this.url = url;
+    this.cacheKey = url;
+    this.cache = sharedCache ?? new SongCache();
     this.targetSampleRate = targetSampleRate;
     this.mode = mode;
     this.foreground = foreground;
@@ -227,20 +250,225 @@ export class TrackStream {
     return Math.max(decoded, this.downloadedSeconds());
   }
 
+  private expectedCacheVersion(): number | undefined {
+    return this.cacheVersion > 0 ? this.cacheVersion : undefined;
+  }
+
+  private knownLength(): number | undefined {
+    return (
+      this.confirmedLength ??
+      this.cache.getMeta(this.cacheKey, this.expectedCacheVersion())?.contentLength
+    );
+  }
+
+  private estimatedLength(): number | undefined {
+    const confirmed = this.knownLength();
+    if (confirmed !== undefined) return confirmed;
+    if (this.transparentCompression) return undefined;
+    if (this.wireContentLength !== undefined) return this.wireContentLength;
+    const meta = this.cache.getMeta(this.cacheKey, this.expectedCacheVersion());
+    return meta?.transparentCompression ? undefined : meta?.wireContentLength;
+  }
+
+  private demuxerLengthFor(kind: ContainerKind): number | undefined {
+    return kind === 'wav' ? this.knownLength() : this.estimatedLength();
+  }
+
   private downloadedSeconds(): number {
     const fmt = this.format;
     if (!fmt?.duration || fmt.duration <= 0) return 0;
-    if (this.cacheEnabled && this.cacheComplete) return fmt.duration;
-    if (this.cacheEnabled && this.contentLength && this.contentLength > 0) {
-      return Math.min(fmt.duration, (this.cacheEndOffset / this.contentLength) * fmt.duration);
+    const ver = this.expectedCacheVersion();
+    const confirmed = this.knownLength();
+    if (
+      this.downloadReachedEof ||
+      (confirmed !== undefined && this.cache.hasComplete(this.cacheKey, confirmed, ver))
+    ) {
+      return fmt.duration;
+    }
+    const est = this.estimatedLength();
+    if (est && est > 0) {
+      const end = this.contiguousAvailableEnd(this.decodeOffset);
+      return Math.min(fmt.duration, (end / est) * fmt.duration);
     }
     return 0;
+  }
+
+  private readCachedSlice(offset: number): Uint8Array | null {
+    const fromCache = this.cache.readSlice(this.cacheKey, offset, this.expectedCacheVersion());
+    if (fromCache) return fromCache;
+    const ov = this.overflowPart;
+    if (ov && offset >= ov.start && offset < ov.start + ov.bytes.byteLength) {
+      const inner = offset - ov.start;
+      return inner > 0 ? ov.bytes.subarray(inner) : ov.bytes;
+    }
+    return null;
+  }
+
+  private contiguousAvailableEnd(fromOffset: number): number {
+    const ver = this.expectedCacheVersion();
+    let end = this.cache.contiguousEnd(this.cacheKey, fromOffset, ver);
+    const ov = this.overflowPart;
+    if (ov && ov.start <= end && ov.start + ov.bytes.byteLength > end) {
+      end = ov.start + ov.bytes.byteLength;
+      end = this.cache.contiguousEnd(this.cacheKey, end, ver);
+    }
+    return end;
+  }
+
+  private downloadCovers(offset: number): boolean {
+    if (!this.downloadActive) return false;
+    return this.downloadPosition <= offset;
+  }
+
+  private isOffsetCoveredByDownload(offset: number): boolean {
+    if (this.downloadCovers(offset)) return true;
+    return this.cache.hasCoveringDownload(this.cacheKey, offset, this.expectedCacheVersion());
+  }
+
+  private unregisterDownloadHandle(): void {
+    if (this.downloadHandle) {
+      this.cache.unregisterDownload(this.downloadHandle);
+      this.downloadHandle = undefined;
+    }
+  }
+
+  private releaseCacheHandles(): void {
+    this.unregisterDownloadHandle();
+    if (this.cachePin) {
+      this.cache.unpin(this.cachePin);
+      this.cachePin = undefined;
+    }
+    if (this.cacheUnsubscribe) {
+      this.cacheUnsubscribe();
+      this.cacheUnsubscribe = undefined;
+    }
+    this.overflowPart = undefined;
+  }
+
+  private reseekPositionForVersionChange(): number | undefined {
+    if (!this.format || this.decodedSourceFrames <= 0) return this.pendingVersionReseek;
+    if (this.mode === 'active' && this.callbacks.getPlaybackTime) {
+      const heard = this.callbacks.getPlaybackTime();
+      if (Number.isFinite(heard) && heard >= 0) return heard;
+    }
+    return this.decodedSourceFrames / this.format.sampleRate;
+  }
+
+  /**
+   * When the server serves a new version of the same URL (ETag or Content-Length changed),
+   * discard all old decode/download state so bytes from two versions never splice together,
+   * then restart cleanly from byte 0 and re-seek to the previous playback position if needed.
+   */
+  private restartForVersionChange(newVersion: number, reseekSeconds?: number): void {
+    if (this.aborted || this.failed) return;
+    this.cacheVersion = newVersion;
+    const dGen = ++this.downloadGen;
+    this.downloadActive = false;
+    this.unregisterDownloadHandle();
+    if (this.downloadController) {
+      this.downloadController.abort();
+      this.downloadController = undefined;
+    }
+    const sGen = ++this.streamGen;
+    this.abortDecodeController();
+    this.closeDecoder();
+    this.demuxer = null;
+    this.container = undefined;
+    this.decoderDelay = 0;
+    this.decoderConfigVerified = false;
+    this.format = null;
+    this.syncedDemuxerFormat = null;
+    this.exactDurationConfirmed = false;
+    this.resampler = null;
+    this.prebuffer = [];
+    this.prebufferedFrames = 0;
+    this.trimStartRemaining = 0;
+    this.trimEndWindow = [];
+    this.trimEndWindowFrames = 0;
+    this.overflowPart = undefined;
+    this.downloadReachedEof = false;
+    this.downloadEofOffset = 0;
+    this.downloadError = undefined;
+    this.tailTransportError = undefined;
+    this.decodeOffset = 0;
+    this.decodedSourceFrames = 0;
+    this.emittedOutputFrames = 0;
+    if (this.cachePin) this.cachePin.readPos = 0;
+    const hadEmitted = this.emittedToCallback;
+    this.emittedToCallback = false;
+    this.pendingVersionReseek =
+      reseekSeconds !== undefined && reseekSeconds > 0 ? reseekSeconds : this.pendingVersionReseek;
+
+    const meta = this.cache.getMeta(this.cacheKey, newVersion);
+    this.confirmedLength = meta?.contentLength;
+    this.transparentCompression = Boolean(meta?.transparentCompression);
+    this.wireContentLength = this.transparentCompression ? undefined : meta?.wireContentLength;
+    this.contentType = meta?.contentType ?? '';
+    this.acceptRanges = meta?.acceptRanges;
+    this.resolvedUrl = meta?.resolvedUrl;
+
+    if (hadEmitted && this.mode === 'active') {
+      this.callbacks.onReset?.(this.pendingVersionReseek ?? 0);
+    }
+
+    this.wakeAll();
+    queueMicrotask(() => {
+      if (this.aborted || this.failed || sGen !== this.streamGen) return;
+      const cachedEnd = this.contiguousAvailableEnd(0);
+      const latestMeta = this.cache.getMeta(this.cacheKey, newVersion);
+      const eofBound =
+        latestMeta?.eofOffset ?? (latestMeta?.complete ? latestMeta.contentLength : undefined);
+      if (eofBound !== undefined && cachedEnd >= eofBound) {
+        this.downloadReachedEof = true;
+        this.downloadEofOffset = eofBound;
+      } else if (!this.cache.hasCoveringDownload(this.cacheKey, cachedEnd, newVersion)) {
+        void this.runDownload(
+          dGen,
+          cachedEnd > 0 && latestMeta?.acceptRanges === true ? cachedEnd : 0,
+        );
+      }
+      void this.runDecode(sGen, null);
+    });
   }
 
   start(): void {
     if (this.started || this.aborted) return;
     this.started = true;
-    void this.runDownload(++this.downloadGen, 0);
+    const existingVer = this.cache.getVersion(this.cacheKey);
+    if (existingVer > 0) this.cacheVersion = existingVer;
+    this.cachePin = this.cache.pin(this.cacheKey, 0);
+    this.cacheUnsubscribe = this.cache.subscribe(this.cacheKey, () => {
+      if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+      this.wakeData();
+    });
+
+    const meta = this.cache.getMeta(this.cacheKey, this.expectedCacheVersion());
+    if (meta) {
+      if (meta.contentLength !== undefined) this.confirmedLength = meta.contentLength;
+      this.transparentCompression = Boolean(meta.transparentCompression);
+      if (!this.transparentCompression && meta.wireContentLength !== undefined) {
+        this.wireContentLength = meta.wireContentLength;
+      }
+      if (meta.contentType) this.contentType = meta.contentType;
+      if (meta.acceptRanges !== undefined) this.acceptRanges = meta.acceptRanges;
+      if (meta.resolvedUrl !== undefined) this.resolvedUrl = meta.resolvedUrl;
+    }
+
+    const cachedEnd = this.contiguousAvailableEnd(0);
+    const eofBound = meta?.eofOffset ?? (meta?.complete ? meta.contentLength : undefined);
+    if (eofBound !== undefined && cachedEnd >= eofBound) {
+      // Entire track is already present in the shared SongCache (e.g. loop:'one' or recent rewind).
+      this.downloadReachedEof = true;
+      this.downloadEofOffset = eofBound;
+    } else if (
+      this.cache.hasCoveringDownload(this.cacheKey, cachedEnd, this.expectedCacheVersion())
+    ) {
+      // A peer stream for the same URL (e.g. loop:'one') is already downloading toward `cachedEnd`.
+    } else if (cachedEnd > 0 && meta?.acceptRanges === true) {
+      void this.runDownload(++this.downloadGen, cachedEnd);
+    } else {
+      void this.runDownload(++this.downloadGen, 0);
+    }
     void this.runDecode(++this.streamGen, null);
   }
 
@@ -265,7 +493,10 @@ export class TrackStream {
       if (!chunk) break;
       const frames = chunk[0]?.length ?? 0;
       this.prebufferedFrames -= frames;
-      if (frames > 0) this.callbacks.onPcm(chunk, frames);
+      if (frames > 0) {
+        this.emittedToCallback = true;
+        this.callbacks.onPcm(chunk, frames);
+      }
     }
     this.prebufferedFrames = 0;
     if (this.finished) {
@@ -326,7 +557,8 @@ export class TrackStream {
     const fmt = this.format;
     const demuxer = this.demuxer;
     if (!fmt || !demuxer || this.aborted) return null;
-    const plan = demuxer.seekPlan(targetSeconds, this.contentLength);
+    const seekLengthHint = this.container === 'wav' ? this.knownLength() : this.estimatedLength();
+    const plan = demuxer.seekPlan(targetSeconds, seekLengthHint);
     if (!plan) return null;
 
     const gen = ++this.streamGen;
@@ -349,48 +581,51 @@ export class TrackStream {
     );
     demuxer.resetForSeek(plan);
 
-    const isEof = this.contentLength !== undefined && plan.byteOffset >= this.contentLength;
-    const canUsePrefix =
-      !isEof &&
-      this.cacheEnabled &&
-      plan.byteOffset >= this.cacheStartOffset &&
-      (plan.byteOffset < this.cacheEndOffset ||
-        this.cacheComplete ||
-        (this.acceptRanges === false && this.cacheStartOffset === 0));
-    const aheadBytes = Math.max(0, this.cacheEndOffset - plan.byteOffset);
+    const confirmedLength = this.knownLength();
+    const meta = this.cache.getMeta(this.cacheKey, this.expectedCacheVersion());
+    const eofBound = confirmedLength ?? meta?.eofOffset;
+    const isEof = eofBound !== undefined && plan.byteOffset >= eofBound;
+    const cachedEnd = this.contiguousAvailableEnd(plan.byteOffset);
+    const hasCompleteTail =
+      (eofBound !== undefined && cachedEnd >= eofBound) ||
+      (this.downloadReachedEof && cachedEnd >= this.downloadEofOffset);
+    const aheadBytes = Math.max(0, cachedEnd - plan.byteOffset);
     const overshootSeconds = Math.max(0, (plan.targetSample - plan.streamSample) / fmt.sampleRate);
+    const estLength = this.estimatedLength();
     const minAheadBytes =
-      this.contentLength && fmt.duration && fmt.duration > 0
-        ? (this.contentLength / fmt.duration) * (overshootSeconds + CACHED_SEEK_MIN_AHEAD_SECONDS)
+      estLength && fmt.duration && fmt.duration > 0
+        ? (estLength / fmt.duration) * (overshootSeconds + CACHED_SEEK_MIN_AHEAD_SECONDS)
         : Number.POSITIVE_INFINITY;
-    const cached = isEof || (canUsePrefix && (this.cacheComplete || aheadBytes >= minAheadBytes));
+    const cached = isEof || hasCompleteTail || aheadBytes >= minAheadBytes;
 
-    if (!isEof && !canUsePrefix) {
+    const downloadCoversGap =
+      this.isOffsetCoveredByDownload(cachedEnd) ||
+      (this.downloadActive && this.acceptRanges === false && plan.byteOffset === 0);
+
+    if (!isEof && !hasCompleteTail && !downloadCoversGap) {
       this.stopDownload();
-      // Keep caching enabled for files within the budget so subsequent seeks in the new
-      // region hit memory instead of issuing repeated Range requests.
-      this.cacheEnabled =
-        this.contentLength === undefined || this.contentLength <= MAX_LOCAL_CACHE_BYTES;
-      this.cacheChunks = [];
-      this.cacheStartOffset = plan.byteOffset;
-      this.cacheEndOffset = plan.byteOffset;
-      this.cacheComplete = false;
+      this.overflowPart = undefined;
       this.downloadError = undefined;
     }
 
     this.decodeOffset = plan.byteOffset;
+    if (this.cachePin) this.cachePin.readPos = plan.byteOffset;
     this.wakeAll();
 
     // Always start after the current turn so AlbumAudio can update workletId and
     // reset the worklet before an immediate EOF seek can invoke onEnd().
     queueMicrotask(() => {
       if (this.aborted || gen !== this.streamGen) return;
-      if (!isEof) {
-        if (!canUsePrefix) {
-          void this.runDownload(++this.downloadGen, plan.byteOffset);
-        } else if (this.downloadError !== undefined && !this.cacheComplete) {
+      if (!isEof && !hasCompleteTail) {
+        if (!downloadCoversGap) {
+          const resumeAt = this.contiguousAvailableEnd(plan.byteOffset);
+          const stillIncomplete = eofBound === undefined || resumeAt < eofBound;
+          if (stillIncomplete) {
+            void this.runDownload(++this.downloadGen, resumeAt);
+          }
+        } else if (this.downloadError !== undefined) {
           this.downloadError = undefined;
-          void this.runDownload(++this.downloadGen, this.cacheEndOffset);
+          void this.runDownload(++this.downloadGen, this.contiguousAvailableEnd(plan.byteOffset));
         }
       }
       void this.runDecode(gen, plan);
@@ -407,10 +642,7 @@ export class TrackStream {
     this.closeDecoder();
     this.prebuffer = [];
     this.prebufferedFrames = 0;
-    this.cacheEnabled = false;
-    this.cacheChunks = [];
-    this.cacheStartOffset = 0;
-    this.cacheEndOffset = 0;
+    this.releaseCacheHandles();
     if (!this.hasProducedAudio) {
       this.readyReject(new DOMException('Aborted', 'AbortError'));
     }
@@ -419,6 +651,8 @@ export class TrackStream {
 
   private stopDownload(): void {
     ++this.downloadGen;
+    this.downloadActive = false;
+    this.unregisterDownloadHandle();
     if (this.downloadController) {
       this.downloadController.abort();
       this.downloadController = undefined;
@@ -459,14 +693,19 @@ export class TrackStream {
 
   private needsDownloadBackpressure(): boolean {
     if (this.aborted) return false;
+    if (this.overflowPart) {
+      return this.decodeOffset < this.overflowPart.start + this.overflowPart.bytes.byteLength;
+    }
     if (this.mode === 'preload') {
       return this.prebufferedFrames >= Math.ceil(PRELOAD_BUFFER_SECONDS * this.targetSampleRate);
     }
     if (this.pausedByUser && this.hasProducedAudio) return true;
-    // Small/medium files download freely into the local byte cache so the progress bar
+    const estLength = this.estimatedLength();
+    const eagerLimit = Math.min(EAGER_CACHE_BYTES, Math.floor(this.cache.maxBytes * 0.5));
+    // Small/medium files download freely into the sparse LRU cache so the progress bar
     // fills smoothly and subsequent seeks hit RAM with zero CDN round-trips.
-    if (this.cacheEnabled) return false;
-    const unreadBytes = this.cacheEndOffset - this.decodeOffset;
+    if (estLength !== undefined && estLength <= eagerLimit) return false;
+    const unreadBytes = this.contiguousAvailableEnd(this.decodeOffset) - this.decodeOffset;
     if (unreadBytes >= MAX_UNCACHED_AHEAD_BYTES) return true;
     const queued = this.callbacks.getQueuedFrames();
     return queued >= Math.ceil(HIGH_WATER_SECONDS * this.targetSampleRate) && unreadBytes > 0;
@@ -488,13 +727,24 @@ export class TrackStream {
     }
   }
 
+  private isAtEof(offset: number): boolean {
+    if (this.downloadReachedEof && offset >= this.downloadEofOffset) return true;
+    const meta = this.cache.getMeta(this.cacheKey, this.expectedCacheVersion());
+    if (meta?.eofOffset !== undefined && offset >= meta.eofOffset) return true;
+    if (meta?.complete && meta.contentLength !== undefined && offset >= meta.contentLength) {
+      return true;
+    }
+    return false;
+  }
+
   private async waitForData(gen: number, offset: number): Promise<void> {
     while (
       !this.aborted &&
       gen === this.streamGen &&
-      offset >= this.cacheEndOffset &&
-      !this.cacheComplete &&
-      this.downloadError === undefined
+      this.readCachedSlice(offset) === null &&
+      !this.isAtEof(offset) &&
+      this.downloadError === undefined &&
+      this.isOffsetCoveredByDownload(offset)
     ) {
       await new Promise<void>((resolve) => {
         this.dataWakeResolver = resolve;
@@ -502,25 +752,26 @@ export class TrackStream {
     }
   }
 
-  private appendCacheChunk(chunk: Uint8Array): void {
-    this.cacheChunks.push(chunk.slice());
-    this.cacheEndOffset += chunk.byteLength;
-    if (this.cacheEnabled && this.cacheEndOffset - this.cacheStartOffset > MAX_LOCAL_CACHE_BYTES) {
-      this.cacheEnabled = false;
-      this.evictConsumedChunks();
+  private storeChunk(offset: number, chunk: Uint8Array, dGen: number): boolean {
+    const ver = this.expectedCacheVersion();
+    if (ver !== undefined && this.cache.getVersion(this.cacheKey) !== ver) {
+      // Another stream bumped the cache version while this download was in flight.
+      if (dGen === this.downloadGen) {
+        this.restartForVersionChange(
+          this.cache.getVersion(this.cacheKey),
+          this.reseekPositionForVersionChange(),
+        );
+      }
+      return false;
     }
-  }
-
-  private evictConsumedChunks(): void {
-    if (this.cacheEnabled) return;
-    while (
-      this.cacheChunks.length > 0 &&
-      this.cacheStartOffset + this.cacheChunks[0].byteLength <= this.decodeOffset
-    ) {
-      const dropped = this.cacheChunks.shift();
-      if (!dropped) break;
-      this.cacheStartOffset += dropped.byteLength;
+    if (!this.cache.put(this.cacheKey, offset, chunk, ver)) {
+      if (ver !== undefined && this.cache.getVersion(this.cacheKey) !== ver) {
+        return false;
+      }
+      this.overflowPart = { start: offset, bytes: chunk.slice() };
+      this.wakeData();
     }
+    return true;
   }
 
   /** Called by AlbumAudio on worklet status updates to resume streaming below low-water mark. */
@@ -697,27 +948,45 @@ export class TrackStream {
       startOffset,
       position: startOffset,
     };
+    this.downloadActive = true;
+    this.downloadPosition = startOffset;
+    this.unregisterDownloadHandle();
+    const dlHandle = this.cache.registerDownload(this.cacheKey, this.cacheVersion, startOffset);
+    this.downloadHandle = dlHandle;
     let resumes = 0;
     try {
       for (;;) {
         const before = state.position;
         try {
-          await this.readConnection(dGen, state);
+          await this.readConnection(dGen, state, dlHandle);
           if (!this.aborted && dGen === this.downloadGen) {
-            this.cacheComplete = true;
+            this.downloadReachedEof = true;
+            this.downloadEofOffset = state.position;
+            if (state.position > 0) this.confirmedLength = state.position;
+            const ver = this.expectedCacheVersion();
+            this.cache.markEof(this.cacheKey, state.position, ver);
             if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
             this.wakeData();
           }
           return;
         } catch (error) {
           if (this.aborted || dGen !== this.downloadGen) return;
+          const currentVer = this.cache.getVersion(this.cacheKey);
+          if (this.cacheVersion > 0 && currentVer > 0 && currentVer !== this.cacheVersion) {
+            this.restartForVersionChange(currentVer, this.reseekPositionForVersionChange());
+            return;
+          }
           if (
             error instanceof AudioHttpError &&
             error.status === 416 &&
             state.position > startOffset
           ) {
             // Nothing left past the resume offset: the server overstated the length.
-            this.cacheComplete = true;
+            this.downloadReachedEof = true;
+            this.downloadEofOffset = state.position;
+            if (state.position > 0) this.confirmedLength = state.position;
+            const ver = this.expectedCacheVersion();
+            this.cache.markEof(this.cacheKey, state.position, ver);
             if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
             this.wakeData();
             return;
@@ -739,6 +1008,16 @@ export class TrackStream {
       if (this.aborted || dGen !== this.downloadGen) return;
       this.downloadError = error;
       this.wakeData();
+    } finally {
+      if (this.downloadHandle === dlHandle) {
+        this.unregisterDownloadHandle();
+      } else {
+        this.cache.unregisterDownload(dlHandle);
+      }
+      if (dGen === this.downloadGen) {
+        this.downloadActive = false;
+        this.wakeData();
+      }
     }
   }
 
@@ -750,7 +1029,11 @@ export class TrackStream {
    * Read one HTTP response, starting at `state.position`, into the byte cache.
    * Throws on failure; `state.transportError` marks network-side failures.
    */
-  private async readConnection(dGen: number, state: DownloadState): Promise<void> {
+  private async readConnection(
+    dGen: number,
+    state: DownloadState,
+    dlHandle: ActiveDownloadHandle,
+  ): Promise<void> {
     const controller = new AbortController();
     this.downloadController = controller;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -799,10 +1082,14 @@ export class TrackStream {
         return;
       }
 
+      const contentEncoding = (response.headers.get('content-encoding') ?? '').trim().toLowerCase();
+      const compressed = contentEncoding.length > 0 && contentEncoding !== 'identity';
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType && !this.contentType) this.contentType = contentType;
       const acceptRangesHeader = (response.headers.get('accept-ranges') ?? '').toLowerCase();
-      if (response.status === 206 || acceptRangesHeader.includes('bytes')) {
+      if (compressed) {
+        this.acceptRanges = false;
+      } else if (response.status === 206 || acceptRangesHeader.includes('bytes')) {
         this.acceptRanges = true;
       } else if (ranged || acceptRangesHeader === 'none') {
         // A full 200 to a Range request: the server ignores ranges.
@@ -810,19 +1097,112 @@ export class TrackStream {
       }
 
       let bodyStart = 0;
-      if (response.status === 206) {
-        const range = /bytes\s+(\d+)-\d+\/(\d+|\*)/i.exec(
-          response.headers.get('content-range') ?? '',
-        );
-        bodyStart = range ? Number(range[1]) : ranged ? state.position : 0;
-        if (range && range[2] !== '*') this.contentLength = Number(range[2]);
-      } else if (state.startOffset === 0 && !resuming) {
-        const cl = Number(response.headers.get('content-length'));
-        if (Number.isFinite(cl) && cl > 0) this.contentLength = cl;
+      let confirmedResponseLength: number | undefined;
+      let wireResponseLength: number | undefined;
+      if (!compressed) {
+        if (response.status === 206) {
+          const range = /bytes\s+(\d+)-\d+\/(\d+|\*)/i.exec(
+            response.headers.get('content-range') ?? '',
+          );
+          bodyStart = range ? Number(range[1]) : ranged ? state.position : 0;
+          if (range && range[2] !== '*') confirmedResponseLength = Number(range[2]);
+        } else {
+          // Inspect Content-Length on every uncompressed 200 (including Range fallbacks)
+          // so a changed resource length triggers a clean version bump before skipping prefix.
+          const cl = Number(response.headers.get('content-length'));
+          if (Number.isFinite(cl) && cl > 0) {
+            if (contentEncoding === 'identity') {
+              confirmedResponseLength = cl;
+            } else {
+              wireResponseLength = cl;
+            }
+          }
+        }
       }
-      if (this.contentLength !== undefined && this.contentLength > MAX_LOCAL_CACHE_BYTES) {
-        this.cacheEnabled = false;
-        this.evictConsumedChunks();
+
+      const etag = response.headers.get('etag') ?? undefined;
+      const prevVersion = this.cacheVersion;
+      const metaRes = this.cache.updateMeta(
+        this.cacheKey,
+        {
+          contentLength: confirmedResponseLength,
+          wireContentLength: wireResponseLength,
+          contentType: this.contentType,
+          acceptRanges: this.acceptRanges,
+          resolvedUrl: this.resolvedUrl,
+          etag,
+        },
+        this.expectedCacheVersion(),
+      );
+      if (metaRes.stale) {
+        // Another stream already bumped the cache version; never write this stale response.
+        void response.body?.cancel().catch(() => {});
+        this.restartForVersionChange(metaRes.version, this.reseekPositionForVersionChange());
+        return;
+      }
+      if (prevVersion === 0) {
+        this.cacheVersion = metaRes.version;
+        dlHandle.version = metaRes.version;
+      } else if (metaRes.changed && metaRes.version !== prevVersion) {
+        // This response itself revealed a new server version (ETag or Content-Length changed).
+        if (
+          state.position === 0 &&
+          bodyStart === 0 &&
+          !this.emittedToCallback &&
+          !this.hasProducedAudio
+        ) {
+          this.cacheVersion = metaRes.version;
+          dlHandle.version = metaRes.version;
+          // Reinitialize local length/compression/codec state from the new version before decoding.
+          const nextMeta = this.cache.getMeta(this.cacheKey, metaRes.version);
+          this.confirmedLength = nextMeta?.contentLength;
+          this.transparentCompression = Boolean(nextMeta?.transparentCompression);
+          this.wireContentLength = this.transparentCompression
+            ? undefined
+            : nextMeta?.wireContentLength;
+          this.decoderDelay = 0;
+          this.decoderConfigVerified = false;
+          // Drop any sniffed prefix or demuxer state from the obsolete version before decoding.
+          if (this.decodeOffset > 0 || this.demuxer !== null) {
+            const nextGen = ++this.streamGen;
+            this.abortDecodeController();
+            this.closeDecoder();
+            this.demuxer = null;
+            this.container = undefined;
+            this.format = null;
+            this.syncedDemuxerFormat = null;
+            this.exactDurationConfirmed = false;
+            this.resampler = null;
+            this.prebuffer = [];
+            this.prebufferedFrames = 0;
+            this.trimStartRemaining = 0;
+            this.trimEndWindow = [];
+            this.trimEndWindowFrames = 0;
+            this.overflowPart = undefined;
+            this.decodeOffset = 0;
+            this.decodedSourceFrames = 0;
+            this.emittedOutputFrames = 0;
+            if (this.cachePin) this.cachePin.readPos = 0;
+            this.wakeAll();
+            void this.runDecode(nextGen, null);
+          }
+        } else {
+          void response.body?.cancel().catch(() => {});
+          this.restartForVersionChange(metaRes.version, this.reseekPositionForVersionChange());
+          return;
+        }
+      }
+      if (compressed) {
+        this.confirmedLength = undefined;
+        this.wireContentLength = undefined;
+        this.transparentCompression = true;
+      } else {
+        if (confirmedResponseLength !== undefined) {
+          this.confirmedLength = confirmedResponseLength;
+        }
+        if (wireResponseLength !== undefined && !this.transparentCompression) {
+          this.wireContentLength = wireResponseLength;
+        }
       }
       if (bodyStart > state.position) {
         throw new UnsupportedStreamError('Server returned a range past the requested offset');
@@ -837,9 +1217,29 @@ export class TrackStream {
         );
         if (this.aborted || dGen !== this.downloadGen) return;
         const slice = skip > 0 ? all.subarray(skip) : all;
+        const chunkOffset = state.position;
         state.position += slice.byteLength;
+        this.downloadPosition = state.position;
+        dlHandle.position = state.position;
+        if (
+          (this.confirmedLength !== undefined && state.position > this.confirmedLength) ||
+          (wireResponseLength !== undefined &&
+            response.status !== 206 &&
+            state.position !== wireResponseLength)
+        ) {
+          // Transparently decompressed response differed from declared Content-Length.
+          this.confirmedLength = undefined;
+          this.wireContentLength = undefined;
+          this.transparentCompression = true;
+          this.acceptRanges = false;
+          this.cache.updateMeta(
+            this.cacheKey,
+            { transparentCompression: true, acceptRanges: false },
+            this.expectedCacheVersion(),
+          );
+        }
         if (slice.byteLength > 0) {
-          this.appendCacheChunk(slice);
+          if (!this.storeChunk(chunkOffset, slice, dGen)) return;
           this.wakeData();
         }
         return;
@@ -854,10 +1254,26 @@ export class TrackStream {
         const { done, value } = await transport(this.readChunkWithStallTimeout(reader, stallMs));
         if (this.aborted || dGen !== this.downloadGen) break;
         if (done) {
-          if (this.contentLength !== undefined && state.position < this.contentLength) {
-            // The connection closed early (e.g. an idle connection dropped during pause).
+          if (this.confirmedLength !== undefined && state.position < this.confirmedLength) {
+            // The connection closed early before reaching a confirmed uncompressed byte length.
             state.transportError = new StreamStallError('Audio stream ended early');
             throw state.transportError;
+          }
+          if (
+            wireResponseLength !== undefined &&
+            response.status !== 206 &&
+            state.position !== wireResponseLength
+          ) {
+            // Uncompressed body length differed from wire Content-Length (e.g. CORS-hidden gzip
+            // that expanded or shrank the payload): record transparent compression cleanly.
+            this.wireContentLength = undefined;
+            this.transparentCompression = true;
+            this.acceptRanges = false;
+            this.cache.updateMeta(
+              this.cacheKey,
+              { transparentCompression: true, acceptRanges: false },
+              this.expectedCacheVersion(),
+            );
           }
           return;
         }
@@ -872,8 +1288,26 @@ export class TrackStream {
           chunk = chunk.subarray(skip);
           skip = 0;
         }
+        const chunkOffset = state.position;
         state.position += chunk.byteLength;
-        this.appendCacheChunk(chunk);
+        this.downloadPosition = state.position;
+        dlHandle.position = state.position;
+        if (
+          (this.confirmedLength !== undefined && state.position > this.confirmedLength) ||
+          (this.wireContentLength !== undefined && state.position > this.wireContentLength)
+        ) {
+          // Decompressed stream exceeded wire Content-Length (e.g. CORS-hidden gzip).
+          this.confirmedLength = undefined;
+          this.wireContentLength = undefined;
+          this.transparentCompression = true;
+          this.acceptRanges = false;
+          this.cache.updateMeta(
+            this.cacheKey,
+            { transparentCompression: true, acceptRanges: false },
+            this.expectedCacheVersion(),
+          );
+        }
+        if (!this.storeChunk(chunkOffset, chunk, dGen)) return;
         this.wakeData();
         if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
       }
@@ -892,6 +1326,7 @@ export class TrackStream {
   private async runDecode(gen: number, seekTarget: SeekTarget | null): Promise<void> {
     const controller = new AbortController();
     this.decodeController = controller;
+    this.tailTransportError = undefined;
     try {
       const startOffset = seekTarget?.byteOffset ?? 0;
       const decodeFromOrigin =
@@ -899,8 +1334,12 @@ export class TrackStream {
         (seekTarget.targetSample === 0 &&
           this.format !== null &&
           seekTarget.byteOffset === this.format.dataOffset);
-      if (seekTarget && this.contentLength !== undefined && startOffset >= this.contentLength) {
-        // Seeking to or past exact EOF: finish cleanly without triggering HTTP 416.
+      const confirmedLength = this.knownLength();
+      const eofBound =
+        confirmedLength ??
+        this.cache.getMeta(this.cacheKey, this.expectedCacheVersion())?.eofOffset;
+      if (seekTarget && eofBound !== undefined && startOffset >= eofBound) {
+        // Seeking to or past confirmed EOF: finish cleanly without triggering HTTP 416.
         await this.finishStream(gen, decodeFromOrigin);
         return;
       }
@@ -910,52 +1349,53 @@ export class TrackStream {
 
       let readPos = startOffset;
       this.decodeOffset = readPos;
+      if (this.cachePin) this.cachePin.readPos = readPos;
       let sniffBuf: Uint8Array = new Uint8Array(0);
-      let cacheIdx = 0;
-      let cacheBase = this.cacheStartOffset;
 
       while (!this.aborted && !this.failed && gen === this.streamGen) {
         await this.waitDecodeBackpressure(gen);
         if (this.aborted || this.failed || gen !== this.streamGen) return;
 
-        if (readPos >= this.cacheEndOffset) {
+        const slice = this.readCachedSlice(readPos);
+        if (slice === null) {
+          const currentVer = this.cache.getVersion(this.cacheKey);
+          if (this.cacheVersion > 0 && currentVer > 0 && currentVer !== this.cacheVersion) {
+            this.restartForVersionChange(currentVer, this.reseekPositionForVersionChange());
+            return;
+          }
           if (this.downloadError !== undefined) throw this.downloadError;
-          if (this.cacheComplete) {
+          if (this.isAtEof(readPos)) {
             if (!this.demuxer && sniffBuf.byteLength > 0) {
               throw new UnsupportedStreamError('Truncated audio header');
             }
             await this.finishStream(gen, decodeFromOrigin);
             return;
           }
+          if (!this.isOffsetCoveredByDownload(readPos)) {
+            // Either no download is running, or an active download is already past an LRU-evicted gap.
+            if (this.downloadActive) this.stopDownload();
+            // Clear any stale overflow chunk past the evicted gap so the restarted download
+            // is not deadlocked by download backpressure waiting for the gap to be decoded.
+            if (this.overflowPart && this.overflowPart.start > readPos) {
+              this.overflowPart = undefined;
+            }
+            this.downloadReachedEof = false;
+            void this.runDownload(++this.downloadGen, readPos);
+          }
           await this.waitForData(gen, readPos);
           continue;
         }
 
-        if (this.cacheStartOffset > cacheBase) {
-          cacheIdx = 0;
-          cacheBase = this.cacheStartOffset;
-        }
-        while (
-          cacheIdx < this.cacheChunks.length &&
-          cacheBase + this.cacheChunks[cacheIdx].byteLength <= readPos
-        ) {
-          cacheBase += this.cacheChunks[cacheIdx].byteLength;
-          cacheIdx++;
-        }
-        if (cacheIdx >= this.cacheChunks.length) {
-          await this.waitForData(gen, readPos);
-          continue;
-        }
-
-        const part = this.cacheChunks[cacheIdx];
-        const inner = readPos - cacheBase;
-        const slice = inner > 0 ? part.subarray(inner) : part;
         readPos += slice.byteLength;
         this.decodeOffset = readPos;
-        if (!this.cacheEnabled) {
-          this.evictConsumedChunks();
-          this.wakeDownload();
+        if (this.cachePin) this.cachePin.readPos = readPos;
+        if (
+          this.overflowPart &&
+          readPos >= this.overflowPart.start + this.overflowPart.bytes.byteLength
+        ) {
+          this.overflowPart = undefined;
         }
+        this.wakeDownload();
 
         let chunk = slice;
         if (!this.demuxer) {
@@ -966,7 +1406,7 @@ export class TrackStream {
             throw new UnsupportedStreamError('Unsupported audio container for streaming');
           }
           this.container = kind;
-          this.demuxer = createDemuxer(kind, this.contentLength);
+          this.demuxer = createDemuxer(kind, this.demuxerLengthFor(kind));
           chunk = sniffBuf;
           sniffBuf = new Uint8Array(0);
         }
@@ -974,13 +1414,19 @@ export class TrackStream {
       }
     } catch (error) {
       if (this.aborted || gen !== this.streamGen) return;
+      const currentVer = this.cache.getVersion(this.cacheKey);
+      if (this.cacheVersion > 0 && currentVer > 0 && currentVer !== this.cacheVersion) {
+        this.restartForVersionChange(currentVer, this.reseekPositionForVersionChange());
+        return;
+      }
       this.failed = true;
+      if (error !== this.downloadError && error !== this.tailTransportError) {
+        // Container or decode data is invalid: purge this cached version so retries start clean.
+        this.cache.invalidate(this.cacheKey, this.expectedCacheVersion());
+      }
       this.stopDownload();
       this.closeDecoder();
-      this.cacheEnabled = false;
-      this.cacheChunks = [];
-      this.cacheStartOffset = 0;
-      this.cacheEndOffset = 0;
+      this.releaseCacheHandles();
       this.readyReject(error);
       this.callbacks.onError(error);
     } finally {
@@ -1000,7 +1446,7 @@ export class TrackStream {
         throw new UnsupportedStreamError('Unsupported audio container for streaming');
       }
       this.container = kind;
-      this.demuxer = createDemuxer(kind, this.contentLength);
+      this.demuxer = createDemuxer(kind, this.demuxerLengthFor(kind));
     }
 
     let packets = this.demuxer.push(chunk);
@@ -1012,14 +1458,59 @@ export class TrackStream {
       }
       const moovOffset = this.demuxer.pendingMoovOffset;
       const moovController = controller ?? new AbortController();
-      const moovResp = await this.fetchWithFallback(
-        { headers: { Range: `bytes=${moovOffset}-` } },
-        moovController,
-        STARTUP_STALL_MS,
-        true,
-      );
+      let moovResp: Response;
+      try {
+        moovResp = await this.fetchWithFallback(
+          { headers: { Range: `bytes=${moovOffset}-` } },
+          moovController,
+          STARTUP_STALL_MS,
+          true,
+        );
+      } catch (error) {
+        this.tailTransportError = error;
+        throw error;
+      }
       if (this.aborted || gen !== this.streamGen) {
         void moovResp.body?.cancel().catch(() => {});
+        return;
+      }
+      const moovEncoding = (moovResp.headers.get('content-encoding') ?? '').trim().toLowerCase();
+      const moovCompressed = moovEncoding.length > 0 && moovEncoding !== 'identity';
+      let moovTotalLength: number | undefined;
+      let moovWireLength: number | undefined;
+      if (!moovCompressed) {
+        if (moovResp.status === 206) {
+          const range = /bytes\s+(\d+)-\d+\/(\d+|\*)/i.exec(
+            moovResp.headers.get('content-range') ?? '',
+          );
+          if (range && range[2] !== '*') moovTotalLength = Number(range[2]);
+        } else {
+          const cl = Number(moovResp.headers.get('content-length'));
+          if (Number.isFinite(cl) && cl > 0) {
+            if (moovEncoding === 'identity') moovTotalLength = cl;
+            else moovWireLength = cl;
+          }
+        }
+      }
+      const moovEtag = moovResp.headers.get('etag') ?? undefined;
+      const moovPrevVer = this.cacheVersion;
+      const moovMeta = this.cache.updateMeta(
+        this.cacheKey,
+        {
+          contentLength: moovTotalLength,
+          wireContentLength: moovWireLength,
+          ...(moovResp.status === 206 ? { acceptRanges: true } : {}),
+          resolvedUrl: this.resolvedUrl,
+          etag: moovEtag,
+        },
+        this.expectedCacheVersion(),
+      );
+      if (
+        moovMeta.stale ||
+        (moovPrevVer > 0 && moovMeta.changed && moovMeta.version !== moovPrevVer)
+      ) {
+        void moovResp.body?.cancel().catch(() => {});
+        this.restartForVersionChange(moovMeta.version);
         return;
       }
       if (moovResp.status !== 206) {
@@ -1027,13 +1518,25 @@ export class TrackStream {
         this.acceptRanges = false;
         throw new UnsupportedStreamError('MP4 moov at end without Range support');
       }
+      if (moovPrevVer === 0) this.cacheVersion = moovMeta.version;
+      if (moovTotalLength !== undefined) this.confirmedLength = moovTotalLength;
       this.acceptRanges = true;
-      const moovBytes = await this.readResponseBytesWithStallTimeout(
-        moovResp,
-        moovController,
-        STARTUP_STALL_MS,
-      );
+      let moovBytes: Uint8Array;
+      try {
+        moovBytes = await this.readResponseBytesWithStallTimeout(
+          moovResp,
+          moovController,
+          STARTUP_STALL_MS,
+        );
+      } catch (error) {
+        this.tailTransportError = error;
+        throw error;
+      }
       if (this.aborted || gen !== this.streamGen) return;
+      if (this.cacheVersion > 0 && this.cache.getVersion(this.cacheKey) !== this.cacheVersion) {
+        this.restartForVersionChange(this.cache.getVersion(this.cacheKey));
+        return;
+      }
       packets = this.demuxer.supplyMoov(moovBytes);
     }
 
@@ -1092,8 +1595,9 @@ export class TrackStream {
     if (this.container === 'mp3') {
       // LAME's header excludes the decoder's own synthesis delay; trim it where the
       // browser's decoder still emits it, so the track starts and ends on its own samples.
-      this.decoderDelay = await mp3DecoderDelay();
+      const delay = await mp3DecoderDelay();
       if (this.aborted || gen !== this.streamGen) return;
+      this.decoderDelay = delay;
       fmt = {
         ...fmt,
         trimStart: fmt.trimStart + this.decoderDelay,
@@ -1102,13 +1606,25 @@ export class TrackStream {
     }
     this.format = fmt;
     this.trimStartRemaining = fmt.trimStart;
-    this.resampler = new StreamingResampler(fmt.sampleRate, this.targetSampleRate, fmt.channels);
+    this.resampler = new StreamingResampler(
+      fmt.sampleRate,
+      this.targetSampleRate,
+      Math.min(2, fmt.channels),
+    );
     if (fmt.codec !== 'pcm') {
       await this.configureDecoder(fmt, gen);
     }
     if (this.aborted || gen !== this.streamGen) return;
     this.syncedDemuxerFormat = demuxerFormat;
     this.callbacks.onFormat(fmt);
+    if (this.pendingVersionReseek !== undefined && !this.aborted && gen === this.streamGen) {
+      const target = this.pendingVersionReseek;
+      this.pendingVersionReseek = undefined;
+      const landed = this.seek(target);
+      if (this.mode === 'active') {
+        this.callbacks.onReset?.(landed ? landed.time : 0);
+      }
+    }
   }
 
   private async configureDecoder(fmt: AudioFormat, gen: number): Promise<void> {
@@ -1136,7 +1652,7 @@ export class TrackStream {
       output: (audioData) => {
         try {
           if (this.aborted || gen !== this.streamGen) return;
-          const pcm = extractAudioData(audioData);
+          const pcm = downmixToStereo(extractAudioData(audioData));
           this.handleDecodedPcm(pcm, gen);
         } finally {
           audioData.close();
@@ -1147,12 +1663,10 @@ export class TrackStream {
         if (!this.aborted && !this.failed && gen === this.streamGen) {
           this.failed = true;
           ++this.streamGen;
+          this.cache.invalidate(this.cacheKey, this.expectedCacheVersion());
           this.stopDownload();
           this.closeDecoder();
-          this.cacheEnabled = false;
-          this.cacheChunks = [];
-          this.cacheStartOffset = 0;
-          this.cacheEndOffset = 0;
+          this.releaseCacheHandles();
           this.readyReject(err);
           this.callbacks.onError(err);
         }
@@ -1170,7 +1684,7 @@ export class TrackStream {
     if (fmt.codec === 'pcm') {
       for (const pkt of packets) {
         if (this.aborted || gen !== this.streamGen) return;
-        const pcm = decodePcmPacket(pkt.data, fmt);
+        const pcm = downmixToStereo(decodePcmPacket(pkt.data, fmt), fmt.pcm?.channelMask);
         this.handleDecodedPcm(pcm, gen);
       }
       return;
@@ -1258,6 +1772,7 @@ export class TrackStream {
       this.prebuffer.push(outChannels);
       this.prebufferedFrames += outFrames;
     } else {
+      this.emittedToCallback = true;
       this.callbacks.onPcm(outChannels, outFrames);
     }
 
@@ -1299,6 +1814,7 @@ export class TrackStream {
         this.prebuffer.push(resampledTail);
         this.prebufferedFrames += outFrames;
       } else {
+        this.emittedToCallback = true;
         this.callbacks.onPcm(resampledTail, outFrames);
       }
     }

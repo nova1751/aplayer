@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { detectContainer } from '../../src/core/streaming/sniff.ts';
+import { downmixToStereo } from '../../src/core/streaming/downmix.ts';
 import { FlacDemuxer, flacCrc8, flacCrc16 } from '../../src/core/streaming/flac-demuxer.ts';
 import { Mp3Demuxer } from '../../src/core/streaming/mp3-demuxer.ts';
 import { Mp4Demuxer } from '../../src/core/streaming/mp4-demuxer.ts';
 import { StreamingResampler } from '../../src/core/streaming/resampler.ts';
+import { SongCache } from '../../src/core/streaming/song-cache.ts';
 import { decodePcmPacket, WavDemuxer } from '../../src/core/streaming/wav-demuxer.ts';
 import { STREAM_WORKLET_CODE } from '../../src/core/streaming/worklet-code.ts';
 
@@ -733,4 +735,214 @@ test('AudioWorklet attributes recovery to the stalled track even when it ends in
   assert.equal(resumed?.trackId, 1);
   assert.equal(ended?.trackId, 1);
   assert.equal(ended?.nextTrackId, 2);
+});
+
+test('StreamingResampler FIR rejects ultrasonic aliasing on 96kHz->48kHz and stays flat in passband', () => {
+  // 1) Passband flatness at 15 kHz during 44.1 kHz -> 48 kHz upsampling.
+  const srcRateUp = 44100;
+  const dstRateUp = 48000;
+  const upInput = new Float32Array(4410);
+  for (let i = 0; i < upInput.length; i++) {
+    upInput[i] = Math.sin((2 * Math.PI * 15000 * i) / srcRateUp);
+  }
+  const up = new StreamingResampler(srcRateUp, dstRateUp, 1);
+  const upOut = up.process([upInput])[0];
+  let upPeak = 0;
+  for (let i = 100; i < upOut.length - 100; i++) upPeak = Math.max(upPeak, Math.abs(upOut[i]));
+  assert.ok(upPeak > 0.99 && upPeak < 1.01, `15 kHz passband peak=${upPeak}`);
+
+  // 2) Anti-aliasing stopband rejection: 30 kHz sine at 96 kHz downsampled to 48 kHz (Nyquist 24 kHz).
+  const srcRateDown = 96000;
+  const dstRateDown = 48000;
+  const downInput = new Float32Array(9600);
+  for (let i = 0; i < downInput.length; i++) {
+    downInput[i] = Math.sin((2 * Math.PI * 30000 * i) / srcRateDown);
+  }
+  const down = new StreamingResampler(srcRateDown, dstRateDown, 1);
+  const downOut = down.process([downInput])[0];
+  let aliasPeak = 0;
+  for (let i = 100; i < downOut.length - 100; i++) {
+    aliasPeak = Math.max(aliasPeak, Math.abs(downOut[i]));
+  }
+  const attenuationDb = -20 * Math.log10(Math.max(aliasPeak, 1e-12));
+  assert.ok(
+    attenuationDb > 65,
+    `expected >65 dB stopband attenuation, got ${attenuationDb.toFixed(1)} dB`,
+  );
+
+  // 3) High-ratio 384 kHz -> 48 kHz (8x) downsampling rejects 35 kHz aliasing (>60 dB).
+  const hiIn = new Float32Array(19200);
+  for (let i = 0; i < hiIn.length; i++) hiIn[i] = Math.sin((2 * Math.PI * 35000 * i) / 384000);
+  const hiDown = new StreamingResampler(384000, 48000, 1);
+  const hiOut = hiDown.process([hiIn])[0];
+  let hiAlias = 0;
+  for (let i = 100; i < hiOut.length - 100; i++) hiAlias = Math.max(hiAlias, Math.abs(hiOut[i]));
+  const hiAttenDb = -20 * Math.log10(Math.max(hiAlias, 1e-12));
+  assert.ok(
+    hiAttenDb > 60,
+    `expected >60 dB 384->48 stopband rejection, got ${hiAttenDb.toFixed(1)} dB`,
+  );
+
+  // 4) Extreme decimation (384 -> 8 kHz, 65 frames): process() + flush() never exceeds rounded frame count (1).
+  const ext = new StreamingResampler(384000, 8000, 1);
+  const extP = ext.process([new Float32Array(65).fill(0.5)])[0].length;
+  const extF = ext.flush()?.[0]?.length ?? 0;
+  assert.equal(extP + extF, Math.round((65 * 8000) / 384000));
+
+  // 5) Extreme decimation (3,072,000 -> 8,000 Hz) split 191 + 1 must retain full left tap wing (no NaN).
+  const ultra = new StreamingResampler(3072000, 8000, 1);
+  const p1 = ultra.process([new Float32Array(191).fill(0.5)])[0];
+  const p2 = ultra.process([new Float32Array(1).fill(0.5)])[0];
+  assert.equal(p1.length, 0);
+  assert.equal(p2.length, 1);
+  assert.ok(Number.isFinite(p2[0]) && Math.abs(p2[0] - 0.5) < 1e-4, `got ${p2[0]}`);
+});
+
+test('SongCache stores sparse intervals, evicts unpinned LRU regions, protects overlapping puts, and prunes empty sources', () => {
+  const cache = new SongCache(100);
+  const a = Uint8Array.from({ length: 40 }, (_, i) => i);
+  const b = Uint8Array.from({ length: 40 }, (_, i) => i + 100);
+  cache.updateMeta('u1', { contentLength: 100, etag: '"v1"' });
+  assert.equal(cache.put('u1', 0, a), true);
+  assert.equal(cache.put('u1', 60, b), true);
+  assert.equal(cache.bytes, 80);
+  assert.equal(cache.contiguousEnd('u1', 0), 40);
+  assert.equal(cache.contiguousEnd('u1', 60), 100);
+  assert.equal(cache.readSlice('u1', 50), null);
+
+  // Pin region around offset 0 so LRU eviction drops offset 60 first instead of offset 0.
+  const pin = cache.pin('u1', 0, 40);
+  const c = new Uint8Array(40).fill(7);
+  assert.equal(cache.put('u2', 0, c), true);
+  assert.ok(cache.readSlice('u1', 0) !== null);
+  assert.equal(cache.readSlice('u1', 60), null);
+  cache.unpin(pin);
+
+  // Overlapping fill bridges gaps without duplicating bytes.
+  const bridge = new Uint8Array(60).fill(9);
+  assert.equal(cache.put('u1', 20, bridge), true);
+  assert.equal(cache.contiguousEnd('u1', 0), 80);
+  assert.equal(cache.readSlice('u1', 10)?.[0], 10);
+
+  // ETag change bumps version and invalidates stale intervals; outdated callers see stale=true.
+  const verBefore = cache.getVersion('u1');
+  const res = cache.updateMeta('u1', { etag: '"v2"' }, verBefore);
+  assert.equal(res.changed, true);
+  assert.equal(res.stale, false);
+  assert.ok(res.version > verBefore);
+  assert.equal(cache.readSlice('u1', 0), null);
+  const staleRes = cache.updateMeta('u1', { etag: '"v1"' }, verBefore);
+  assert.equal(staleRes.stale, true);
+  assert.equal(staleRes.changed, false);
+
+  // Overlapping put under tight budget must not evict its own reused interval and report true,
+  // nor partially evict another key when the write cannot fit.
+  const tight = new SongCache(8);
+  assert.equal(tight.put('k1', 0, new Uint8Array(4).fill(1)), true);
+  assert.equal(tight.put('k2', 0, new Uint8Array(4).fill(2)), true);
+  assert.equal(tight.put('k1', 2, new Uint8Array(8).fill(3)), false);
+  assert.ok(tight.readSlice('k2', 0) !== null, 'failed put must not evict sibling key');
+
+  // Evicting the only prior part of the same key during put() must not prune the active source.
+  const tiny = new SongCache(4);
+  assert.equal(tiny.put('same', 0, new Uint8Array(4).fill(1)), true);
+  assert.equal(tiny.put('same', 4, new Uint8Array(4).fill(2)), true);
+  assert.equal(tiny.bytes, 4);
+  assert.equal(tiny.sourceCount, 1);
+  assert.equal(tiny.readSlice('same', 4)?.[0], 2);
+
+  // Failed oversized puts without handles must not leave empty source entries behind.
+  const oversize = new SongCache(4);
+  for (let i = 0; i < 8; i++) {
+    assert.equal(oversize.put(`big-${i}`, 0, new Uint8Array(5)), false);
+  }
+  assert.equal(oversize.bytes, 0);
+  assert.equal(oversize.sourceCount, 0);
+
+  // Confirmed EOF offset persists across head eviction so followers do not request past EOF.
+  const eofCache = new SongCache(8);
+  const verEof = eofCache.updateMeta('eof', { acceptRanges: true }).version;
+  assert.equal(eofCache.put('eof', 0, new Uint8Array(4), verEof), true);
+  assert.equal(eofCache.put('eof', 4, new Uint8Array(4), verEof), true);
+  eofCache.markEof('eof', 8, verEof);
+  assert.equal(eofCache.put('other', 0, new Uint8Array(4)), true);
+  assert.equal(eofCache.getMeta('eof', verEof)?.complete, false);
+  assert.equal(eofCache.getMeta('eof', verEof)?.eofOffset, 8);
+
+  // Empty failed sources are pruned once listeners/pins release (no Map growth leak).
+  const leakCache = new SongCache(1024);
+  for (let i = 0; i < 50; i++) {
+    const k = `err-${i}`;
+    const unsub = leakCache.subscribe(k, () => {});
+    const h = leakCache.pin(k, 0, 64);
+    leakCache.unpin(h);
+    unsub();
+  }
+  assert.equal(leakCache.sourceCount, 0);
+});
+
+test('downmixToStereo folds 5.1/6.1 and non-standard 2-channel masks without clipping', () => {
+  const stereo = [new Float32Array([0.5]), new Float32Array([-0.5])];
+  assert.equal(downmixToStereo(stereo), stereo);
+  assert.equal(downmixToStereo(stereo, 0x0003), stereo);
+
+  // 2-channel FC + LFE (0x000c): LFE-only signal must be muted rather than routed to Right.
+  const frames = 4;
+  const zero = new Float32Array(frames);
+  const lfe = new Float32Array(frames).fill(1);
+  const mixedFcLfe = downmixToStereo([zero, lfe], 0x000c);
+  assert.equal(mixedFcLfe[0][0], 0);
+  assert.equal(mixedFcLfe[1][0], 0);
+
+  // 5.1: only center channel active -> equal energy in L and R, non-zero and <= 1.
+  const center = new Float32Array(frames).fill(1);
+  const mixed = downmixToStereo([zero, zero, center, zero, zero, zero]);
+  assert.equal(mixed.length, 2);
+  assert.ok(mixed[0][0] > 0.25 && mixed[0][0] <= 1);
+  assert.equal(mixed[0][0], mixed[1][0]);
+
+  // 7-channel 6.1 WAVE_FORMAT_EXTENSIBLE (mask 0x70f: FL|FR|FC|LFE|BC|SL|SR): Side Right must route only to R.
+  const sideRight = new Float32Array(frames).fill(1);
+  const mixed61 = downmixToStereo([zero, zero, zero, zero, zero, zero, sideRight], 0x70f);
+  assert.equal(mixed61[0][0], 0);
+  assert.ok(mixed61[1][0] > 0.2 && mixed61[1][0] <= 1);
+
+  // Full-scale on all channels must not clip.
+  const ones = new Float32Array(frames).fill(1);
+  const full = downmixToStereo([ones, ones, ones, ones, ones, ones]);
+  assert.ok(full[0][0] <= 1.00001 && full[1][0] <= 1.00001);
+});
+
+test('WavDemuxer streaming placeholder never truncates PCM to a smaller Content-Length hint', () => {
+  const pcmBytes = 1600; // 800 mono 16-bit frames
+  const wav = new Uint8Array(44 + pcmBytes);
+  const v = new DataView(wav.buffer);
+  wav.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  v.setUint32(4, 0xffffffff, true);
+  wav.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+  wav.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 1, true); // mono
+  v.setUint32(24, 8000, true);
+  v.setUint32(28, 16000, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  wav.set([0x64, 0x61, 0x74, 0x61], 36); // data
+  v.setUint32(40, 0xffffffff, true);
+
+  const demuxer = new WavDemuxer(244);
+  const pkts = [...demuxer.push(wav.subarray(0, 100)), ...demuxer.push(wav.subarray(100))];
+  const decodedFrames = pkts.reduce((acc, p) => acc + (p.samples ?? 0), 0);
+  assert.equal(decodedFrames, 800);
+
+  // Seeking back to 0 on a streaming placeholder WAV must also preserve unbounded PCM decoding.
+  const plan = demuxer.seekPlan(0);
+  assert.ok(plan);
+  demuxer.resetForSeek(plan);
+  const afterSeek = demuxer.push(wav.subarray(plan.byteOffset));
+  assert.equal(
+    afterSeek.reduce((acc, p) => acc + (p.samples ?? 0), 0),
+    800,
+  );
 });

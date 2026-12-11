@@ -1,4 +1,5 @@
 import type { MediaClock } from '../types';
+import { SongCache } from './streaming/song-cache';
 import {
   AudioHttpError,
   isRetryableStreamError,
@@ -19,6 +20,8 @@ type StreamTrack = {
   duration: number;
   bufferedSeconds: number;
   baseTime: number;
+  /** Audible position latched at pause() so pausing never jumps forward by output pipeline latency. */
+  pausedDisplayTime?: number;
   playedFrames: number;
   statusCtxTime: number;
   queuedFrames: number;
@@ -114,6 +117,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private silent = false;
   /** URLs confirmed to require native playback (unsupported streaming format or CORS-blocked). */
   private readonly nativeOnlyUrls = new Set<string>();
+  /** Shared bounded sparse byte cache reused across seeks, loop:'one', and recent tracks. */
+  private readonly songCache = new SongCache();
 
   constructor(
     private nextUrl: () => string | undefined,
@@ -269,16 +274,38 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     return t.duration > 0 ? Math.min(t.duration, pos) : pos;
   }
 
+  /** Hardware audio output pipeline latency in seconds (0 when unavailable). */
+  private outputLatency(ctx: AudioContext): number {
+    if (typeof ctx.getOutputTimestamp !== 'function') return 0;
+    const stamp = ctx.getOutputTimestamp();
+    if (
+      typeof stamp?.performanceTime !== 'number' ||
+      typeof stamp.contextTime !== 'number' ||
+      !(stamp.performanceTime > 0) ||
+      !(stamp.contextTime >= 0)
+    ) {
+      return 0;
+    }
+    const heard = stamp.contextTime + Math.max(0, performance.now() - stamp.performanceTime) / 1000;
+    const latency = ctx.currentTime - heard;
+    return latency > 0 && latency < 1 ? latency : 0;
+  }
+
   get currentTime() {
     if (this.native) return this.native.currentTime;
     const t = this.current;
     if (!t) return 0;
+    if (!this.playing && t.pausedDisplayTime !== undefined) {
+      return t.duration > 0 ? Math.min(t.duration, t.pausedDisplayTime) : t.pausedDisplayTime;
+    }
     const base = t.baseTime + (this.ctx ? t.playedFrames / this.ctx.sampleRate : 0);
-    const live =
-      this.playing && t.workletId !== undefined && !t.underrun && this.ctx && t.statusCtxTime > 0
-        ? Math.max(0, this.ctx.currentTime - t.statusCtxTime)
-        : 0;
-    const raw = base + live;
+    let raw = base;
+    if (this.playing && t.workletId !== undefined && this.ctx && t.statusCtxTime > 0) {
+      const elapsed = Math.max(0, this.ctx.currentTime - t.statusCtxTime);
+      const heard = base + elapsed - this.outputLatency(this.ctx);
+      // During underrun the hardware pipeline is still draining up to `base` rendered frames.
+      raw = t.underrun ? Math.max(t.baseTime, Math.min(base, heard)) : Math.max(t.baseTime, heard);
+    }
     return t.duration > 0 ? Math.min(t.duration, raw) : raw;
   }
 
@@ -332,6 +359,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     // Plan the seek first: when the stream cannot seek, keep playing undisturbed.
     const landed = t.stream?.audioFormat ? t.stream.seek(clamped) : null;
     if (t.stream && landed !== null) {
+      t.pausedDisplayTime = undefined;
       t.endedInWorklet = false;
       t.streamFailed = false;
       t.pendingSeek = undefined;
@@ -383,6 +411,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       }
     } else if (t.workletId === undefined) {
       // Not sounding yet (never played, or the format is still unknown): start here.
+      t.pausedDisplayTime = undefined;
       t.baseTime = clamped;
       t.pendingSeek = clamped;
     }
@@ -557,8 +586,13 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     if (msg.type === 'status') {
       if (t && msg.trackId === t.workletId) {
         if (this.playing || msg.playedFrames >= t.playedFrames) {
+          const progressed = msg.playedFrames !== t.playedFrames;
           t.playedFrames = msg.playedFrames;
-          t.statusCtxTime = msg.contextTime;
+          // During underrun keep the initial underrun timestamp intact while playedFrames
+          // is unchanged so outputLatency drain finishes smoothly instead of resetting.
+          if (!t.underrun || progressed) {
+            t.statusCtxTime = msg.contextTime;
+          }
         }
         if (
           msg.playedFrames > 0 &&
@@ -683,6 +717,27 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.postWorklet({ type: 'endTrack', trackId: t.workletId });
         this.attachNextToWorklet();
       },
+      onReset: (time: number) => {
+        if (this.current !== t || t.workletId === undefined) return;
+        this.clearWaitingGrace();
+        t.pausedDisplayTime = undefined;
+        t.endedInWorklet = false;
+        t.streamFailed = false;
+        t.playedFrames = 0;
+        t.queuedFrames = 0;
+        t.underrun = false;
+        t.cachedSeek = false;
+        t.baseTime = Math.max(0, time);
+        t.statusCtxTime = this.ctx?.currentTime ?? 0;
+        if (this.next?.workletId !== undefined) {
+          this.releaseTrack(this.next);
+          this.next = undefined;
+        }
+        const waitForFirstFrame = this.playing;
+        t.awaitingAudio = waitForFirstFrame;
+        this.resetWorklet(t, undefined, waitForFirstFrame);
+        if (this.playing) this.postWorklet({ type: 'play' });
+      },
       onError: (error: unknown) => {
         if (this.current !== t) return;
         if (error instanceof UnsupportedStreamError) this.nativeOnlyUrls.add(t.url);
@@ -690,6 +745,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         this.markStreamFailed(t, error);
       },
       getQueuedFrames: () => t.queuedFrames,
+      getPlaybackTime: () => (this.current === t ? this.currentTime : this.trackPosition(t)),
     };
   }
 
@@ -712,6 +768,19 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         if (this.next !== next || next.workletId === undefined || next.streamFailed) return;
         next.endedInWorklet = true;
         this.postWorklet({ type: 'endTrack', trackId: next.workletId });
+      },
+      onReset: () => {
+        if (this.next !== next || next.workletId === undefined) return;
+        if (this.current?.workletId !== undefined) {
+          this.postWorklet({
+            type: 'dropAfter',
+            trackId: this.current.workletId,
+            dropId: next.workletId,
+          });
+        }
+        this.releaseTrack(next);
+        this.next = undefined;
+        if (this.playing) this.refreshNext();
       },
       onError: (error: unknown) => {
         if (this.next !== next) return;
@@ -788,6 +857,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     }
     const revision = ++this.playRevision;
     this.playing = true;
+    t.pausedDisplayTime = undefined;
     const awaitingAudio = t.awaitingAudio;
     const cachedSeek = t.cachedSeek;
     t.underrun = awaitingAudio;
@@ -839,6 +909,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
           'preload',
           this.makeActiveCallbacks(t),
           true,
+          this.songCache,
         );
         t.stream.start();
       } else {
@@ -1078,7 +1149,9 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       return;
     }
     if (!this.playing) return;
+    const audibleNow = this.currentTime;
     if (this.current) {
+      this.current.pausedDisplayTime = audibleNow;
       if (this.current.underrun) this.current.awaitingAudio = true;
       this.current.waitingPublic = false;
     }
@@ -1159,6 +1232,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       ctx.sampleRate,
       'preload',
       this.makePreloadCallbacks(next),
+      false,
+      this.songCache,
     );
     next.stream = stream;
     stream.start();
@@ -1208,6 +1283,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
   destroy() {
     this.src = '';
+    this.songCache.clear();
     this.clearWaitingGrace();
     this.clearContextStall();
     if (this.fallback) {

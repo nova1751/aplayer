@@ -1191,3 +1191,49 @@ test('list.add preserves played shuffle prefix and progress drag ignores release
   });
   expect(sought).toBe(0);
 });
+
+test('loop: one reuses the shared SongCache without fetching the track a second time', async ({
+  page,
+}) => {
+  const shortTrack = wav(0, Math.round(rate * 0.8));
+  let requests = 0;
+
+  await page.route('**/loop-cache/track.wav', (route) => {
+    requests++;
+    return route.fulfill({
+      body: shortTrack,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(shortTrack.byteLength),
+      },
+    });
+  });
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      loop: 'one',
+      preload: 'none',
+      audio: [{ name: 'Loop One', url: '/loop-cache/track.wav' }],
+    });
+    let ended = 0;
+    player.on('ended', () => {
+      ended++;
+    });
+    Object.assign(window, { player, loopEnded: () => ended });
+  });
+
+  await page.locator('#player .aplayer-button').click();
+  // Wait for two full loop iterations to prove the repeated preload/playback stayed in RAM.
+  await page.waitForFunction(
+    () => (window as unknown as { loopEnded: () => number }).loopEnded() >= 2,
+    undefined,
+    { timeout: 6000 },
+  );
+  expect(requests).toBe(1);
+});
