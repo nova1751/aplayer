@@ -14,6 +14,7 @@ export type PlayerOptions = Required<
     | 'fixed'
     | 'mini'
     | 'autoplay'
+    | 'playOnSkip'
     | 'mutex'
     | 'gapless'
     | 'mediaSession'
@@ -36,6 +37,8 @@ export interface Track {
   artist?: string;
   album?: string;
   cover?: string;
+  /** Optional duration hint in seconds so MediaSession renders the real scrubber before headers arrive. */
+  duration?: number;
   theme?: string;
   lrc?: string;
   type?: string;
@@ -58,6 +61,8 @@ export interface Options {
   gapless?: boolean | { sampleRate: number };
   preload?: 'auto' | 'metadata' | 'none';
   autoplay?: boolean;
+  /** Start playback automatically when skipping tracks while paused (Apple Music / NetEase style). */
+  playOnSkip?: boolean;
   fixed?: boolean;
   mini?: boolean;
   mutex?: boolean;

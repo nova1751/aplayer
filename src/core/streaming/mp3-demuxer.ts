@@ -159,6 +159,17 @@ export class Mp3Demuxer implements StreamDemuxer {
   private observedAudioFrames = 0;
   private observedHighWaterByte = 0;
   private observingSequential = true;
+  /** Verified frame checkpoints collected during sequential decode for exact VBR seeks in cached regions. */
+  private verifiedIndex: Array<{ byteOffset: number; sample: number }> = [];
+  private verifiedIndexStride = 16;
+  private verifiedEndSample = Number.NEGATIVE_INFINITY;
+  private pendingCheckpoint?: {
+    byteOffset: number;
+    nextByteOffset: number;
+    sample: number;
+    sampleRate: number;
+    channels: number;
+  };
   /** After a seek: the first sync must be confirmed by a second header before it is trusted. */
   private resyncPending = false;
   /** CBR seek: the audio frame index the plan's `streamSample` refers to. */
@@ -181,6 +192,7 @@ export class Mp3Demuxer implements StreamDemuxer {
   flush(): DemuxedPacket[] {
     const packets = this.extract(true);
     this.buf = new Uint8Array(0);
+    this.pendingCheckpoint = undefined;
     return packets;
   }
 
@@ -216,6 +228,27 @@ export class Mp3Demuxer implements StreamDemuxer {
         byteOffset,
         targetSample,
         streamSample: frame * this.samplesPerFrame - fmt.trimStart,
+      };
+    }
+
+    // VBR: prefer verified frame checkpoints already scanned sequentially so cached seeks are sample-exact.
+    if (
+      this.verifiedIndex.length > 0 &&
+      streamSample >= this.verifiedIndex[0].sample &&
+      streamSample <= this.verifiedEndSample
+    ) {
+      let lo = 0;
+      let hi = this.verifiedIndex.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (this.verifiedIndex[mid].sample <= streamSample) lo = mid;
+        else hi = mid - 1;
+      }
+      const checkpoint = this.verifiedIndex[lo];
+      return {
+        byteOffset: checkpoint.byteOffset,
+        targetSample,
+        streamSample: checkpoint.sample,
       };
     }
 
@@ -264,6 +297,15 @@ export class Mp3Demuxer implements StreamDemuxer {
     this.skipFrames = 0;
     this.seekFrame = this.cbr ? Math.round(this.sampleCursor / this.samplesPerFrame) : undefined;
     this.observingSequential = target.byteOffset === (this.format?.dataOffset ?? 0);
+    this.pendingCheckpoint = undefined;
+  }
+
+  private pushVerifiedCheckpoint(byteOffset: number, sample: number): void {
+    this.verifiedIndex.push({ byteOffset, sample });
+    if (this.verifiedIndex.length >= 4096) {
+      this.verifiedIndex = this.verifiedIndex.filter((_, idx) => idx % 2 === 0);
+      this.verifiedIndexStride *= 2;
+    }
   }
 
   private isTrailingId3v1(offset: number): boolean {
@@ -353,11 +395,24 @@ export class Mp3Demuxer implements StreamDemuxer {
 
       const header = parseMp3FrameHeader(this.buf, 0);
       if (!header || (this.expectedSampleRate && header.sampleRate !== this.expectedSampleRate)) {
+        this.pendingCheckpoint = undefined;
         // Resync byte-by-byte to the next 0xFF sync candidate.
         let next = 1;
         while (next < this.buf.byteLength && this.buf[next] !== 0xff) next++;
         this.consume(next);
         continue;
+      }
+
+      if (this.pendingCheckpoint) {
+        const pending = this.pendingCheckpoint;
+        this.pendingCheckpoint = undefined;
+        if (
+          this.fileCursor === pending.nextByteOffset &&
+          header.sampleRate === pending.sampleRate &&
+          header.channels === pending.channels
+        ) {
+          this.pushVerifiedCheckpoint(pending.byteOffset, pending.sample);
+        }
       }
 
       if (this.buf.byteLength < header.frameLength) {
@@ -387,6 +442,14 @@ export class Mp3Demuxer implements StreamDemuxer {
 
       const frameBytes = this.buf.slice(0, header.frameLength);
       const frameOffset = this.fileCursor;
+      const remainingAfterFrame = this.buf.byteLength - header.frameLength;
+      const nextFrameHeader =
+        remainingAfterFrame >= 4 ? parseMp3FrameHeader(this.buf, header.frameLength) : null;
+      const hasContiguousNext = Boolean(
+        nextFrameHeader &&
+          nextFrameHeader.sampleRate === header.sampleRate &&
+          nextFrameHeader.channels === header.channels,
+      );
       this.consume(header.frameLength);
 
       if (this.skipFrames > 0) {
@@ -453,6 +516,21 @@ export class Mp3Demuxer implements StreamDemuxer {
 
       let statsUpdated = false;
       if (this.observingSequential && frameOffset >= this.observedHighWaterByte) {
+        const frameSample = this.sampleCursor - (this.format?.trimStart ?? 0);
+        if (this.observedAudioFrames % this.verifiedIndexStride === 0) {
+          if (hasContiguousNext) {
+            this.pushVerifiedCheckpoint(frameOffset, frameSample);
+          } else if (!eof && remainingAfterFrame < 4) {
+            this.pendingCheckpoint = {
+              byteOffset: frameOffset,
+              nextByteOffset: frameOffset + header.frameLength,
+              sample: frameSample,
+              sampleRate: header.sampleRate,
+              channels: header.channels,
+            };
+          }
+        }
+        this.verifiedEndSample = frameSample + header.samplesPerFrame;
         this.observedAudioBytes += frameBytes.byteLength;
         this.observedAudioFrames++;
         this.observedHighWaterByte = frameOffset + frameBytes.byteLength;

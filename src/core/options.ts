@@ -23,6 +23,7 @@ export default function handleOptions(input: Options = {}): PlayerOptions {
     mini: input.narrow || input.fixed || false,
     fixed: false,
     autoplay: false,
+    playOnSkip: false,
     gapless: false,
     mediaSession: true,
     mutex: true,

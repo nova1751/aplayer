@@ -119,6 +119,70 @@ export class StreamingResampler {
     }
   }
 
+  get isPassthrough(): boolean {
+    return this.passthrough;
+  }
+
+  get halfTaps(): number {
+    return this.bank?.halfTaps ?? 0;
+  }
+
+  /**
+   * Emit all remaining output samples belonging to the current segment (`o * sourceRate < totalIn * targetRate`)
+   * using the next track's leading source samples as the right FIR filter wing, while preserving
+   * `history`, `totalIn`, and `totalOut` so the successor can continue seamlessly on the same instance.
+   */
+  finishSegmentWithLookahead(lookahead: Float32Array[]): Float32Array[] | null {
+    if (this.passthrough || !this.primed || this.flushed) return null;
+    const bank = this.bank;
+    if (!bank) return null;
+    const { halfTaps, taps, table } = bank;
+    const histLen = this.historyLen;
+
+    const targetOut = Math.round((this.totalIn * this.targetRate) / this.sourceRate);
+    const count = Math.max(0, targetOut - this.totalOut);
+    if (count === 0) return null;
+
+    const windowStart = this.totalIn - histLen;
+    const lookLen = lookahead[0]?.length ?? 0;
+    const output: Float32Array[] = [];
+    for (let c = 0; c < this.channels; c++) {
+      const hist = this.history[c];
+      const nextSrc = lookahead[c];
+      const fallbackLast = hist[histLen - 1];
+      const out = new Float32Array(count);
+      for (let o = 0; o < count; o++) {
+        const pos = (this.totalOut + o) * this.ratio;
+        const i = Math.floor(pos);
+        const phase = Math.round((pos - i) * PHASES);
+        const phaseBase = phase * taps;
+        const localStart = i - (halfTaps - 1) - windowStart;
+
+        let acc = 0;
+        for (let k = 0; k < taps; k++) {
+          const idx = localStart + k;
+          let sample: number;
+          if (idx < 0) {
+            sample = hist[0];
+          } else if (idx < histLen) {
+            sample = hist[idx];
+          } else {
+            const aheadIdx = idx - histLen;
+            sample =
+              nextSrc && lookLen > 0
+                ? nextSrc[aheadIdx < lookLen ? aheadIdx : lookLen - 1]
+                : fallbackLast;
+          }
+          acc += sample * table[phaseBase + k];
+        }
+        out[o] = acc;
+      }
+      output.push(out);
+    }
+    this.totalOut += count;
+    return output;
+  }
+
   reset() {
     this.totalIn = 0;
     this.totalOut = 0;

@@ -946,3 +946,125 @@ test('WavDemuxer streaming placeholder never truncates PCM to a smaller Content-
     800,
   );
 });
+
+test('Mp3Demuxer uses verified sequential checkpoints for exact VBR seeks in cached regions', () => {
+  // Build an untagged VBR MP3: first 200 frames at 64 kbps (208 B), next 200 frames at 320 kbps (1044 B).
+  const bitrateIdxFor = (kbps: number) => (kbps === 64 ? 5 : 14);
+  const frames: Uint8Array[] = [];
+  const offsets: number[] = [];
+  let cursor = 0;
+  for (let i = 0; i < 400; i++) {
+    const kbps = i < 200 ? 64 : 320;
+    const len = Math.floor((144000 * kbps) / 44100);
+    const frame = new Uint8Array(len);
+    frame[0] = 0xff;
+    frame[1] = 0xfb;
+    frame[2] = bitrateIdxFor(kbps) << 4;
+    frame[3] = 0xc0; // mono
+    new DataView(frame.buffer).setUint16(24, i, false);
+    offsets.push(cursor);
+    cursor += len;
+    frames.push(frame);
+  }
+  const stream = new Uint8Array(cursor);
+  for (let i = 0; i < frames.length; i++) stream.set(frames[i], offsets[i]);
+
+  const demuxer = new Mp3Demuxer(stream.byteLength);
+  demuxer.push(stream);
+  demuxer.flush();
+
+  // Seek to frame 150 (in the 64 kbps region where average-bitrate estimation would be far off).
+  const targetFrame = 150;
+  const targetSec = (targetFrame * 1152) / 44100;
+  const plan = demuxer.seekPlan(targetSec, stream.byteLength);
+  assert.ok(plan);
+  // Checkpoint must land at or before frame 150-2 (warmup) with exact verified byteOffset & sample.
+  const checkpointFrame = plan.streamSample / 1152;
+  assert.ok(Number.isInteger(checkpointFrame));
+  assert.ok(checkpointFrame <= targetFrame - 2);
+  assert.equal(plan.byteOffset, offsets[checkpointFrame]);
+
+  demuxer.resetForSeek(plan);
+  const resynced = [...demuxer.push(stream.subarray(plan.byteOffset)), ...demuxer.flush()];
+  assert.ok(resynced.length > 0);
+  const landedFrame = new DataView(resynced[0].data.buffer, resynced[0].data.byteOffset).getUint16(
+    24,
+    false,
+  );
+  assert.equal(landedFrame, checkpointFrame);
+
+  // Feeding 1 frame per push() chunk must still record verified checkpoints across boundaries.
+  const chunked = new Mp3Demuxer(stream.byteLength);
+  for (const frame of frames) chunked.push(frame);
+  chunked.flush();
+  const chunkedPlan = chunked.seekPlan(targetSec, stream.byteLength);
+  assert.ok(chunkedPlan);
+  assert.equal(chunkedPlan.byteOffset, plan.byteOffset);
+  assert.equal(chunkedPlan.streamSample, plan.streamSample);
+});
+
+test('StreamingResampler finishSegmentWithLookahead emits exact split segments bit-identically', () => {
+  // 48002 samples at 96 kHz split at an odd frame (24001 + 24001) -> 24001 output frames at 48 kHz.
+  const totalSamples = 48002;
+  const full = new Float32Array(totalSamples);
+  for (let n = 0; n < totalSamples; n++) {
+    full[n] = Math.sin((2 * Math.PI * 1000 * n) / 96000);
+  }
+  const split = 24001;
+  const partA = full.subarray(0, split);
+  const partB = full.subarray(split);
+
+  const concat = (chunks: Float32Array[]) => {
+    const out = new Float32Array(chunks.reduce((s, c) => s + c.length, 0));
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.length;
+    }
+    return out;
+  };
+
+  // Reference unbroken stream.
+  const ref = new StreamingResampler(96000, 48000, 1);
+  const refParts = [ref.process([full])[0]];
+  const refTail = ref.flush();
+  if (refTail) refParts.push(refTail[0]);
+  const expected = concat(refParts);
+
+  // Split stream using finishSegmentWithLookahead + continued resampler instance.
+  const r = new StreamingResampler(96000, 48000, 1);
+  const aParts = [r.process([partA])[0]];
+  const aTail = r.finishSegmentWithLookahead([partB.subarray(0, r.halfTaps)]);
+  if (aTail) aParts.push(aTail[0]);
+  const outA = concat(aParts);
+
+  const bParts = [r.process([partB])[0]];
+  const bTail = r.flush();
+  if (bTail) bParts.push(bTail[0]);
+  const outB = concat(bParts);
+
+  // Track A owns all samples strictly < split (0..12000 -> 12001 samples); Track B owns 12001..24000 (12000 samples).
+  assert.equal(outA.length, 12001);
+  assert.equal(outB.length, 12000);
+  const stitched = concat([outA, outB]);
+  assert.equal(stitched.length, expected.length);
+  let maxDiff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    maxDiff = Math.max(maxDiff, Math.abs(stitched[i] - expected[i]));
+  }
+  assert.equal(maxDiff, 0);
+
+  // 96 -> 44.1 kHz with 135 + 1 frames must not emit an extra frame past Math.round(136 * 44100 / 96000) = 62.
+  const shortFull = Float32Array.from({ length: 136 }, (_, i) => Math.sin(i * 0.2));
+  const refShort = new StreamingResampler(96000, 44100, 1);
+  const refShortLen =
+    refShort.process([shortFull])[0].length + (refShort.flush()?.[0]?.length ?? 0);
+  const splitShort = new StreamingResampler(96000, 44100, 1);
+  const seg1Len =
+    splitShort.process([shortFull.subarray(0, 135)])[0].length +
+    (splitShort.finishSegmentWithLookahead([shortFull.subarray(135)])?.[0]?.length ?? 0);
+  const seg2Len =
+    splitShort.process([shortFull.subarray(135)])[0].length +
+    (splitShort.flush()?.[0]?.length ?? 0);
+  assert.equal(seg1Len + seg2Len, refShortLen);
+});

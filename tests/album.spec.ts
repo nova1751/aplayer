@@ -1237,3 +1237,316 @@ test('loop: one reuses the shared SongCache without fetching the track a second 
   );
   expect(requests).toBe(1);
 });
+
+test('AudioWorklet processorerror recovers cleanly to native playback from confirmed position', async ({
+  page,
+}) => {
+  const track = wav(0, rate * 4);
+  await page.route('**/worklet-error/track.wav', (route) =>
+    route.fulfill({
+      body: track,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(track.byteLength),
+      },
+    }),
+  );
+
+  await page.addInitScript(() => {
+    const NativeNode = window.AudioWorkletNode;
+    window.AudioWorkletNode = class extends NativeNode {
+      constructor(...args: ConstructorParameters<typeof AudioWorkletNode>) {
+        super(...args);
+        (window as unknown as { __lastWorklet?: AudioWorkletNode }).__lastWorklet = this;
+      }
+    };
+  });
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const url = '/aplayer.mjs';
+    const { default: APlayer } = await import(url);
+    const player = new APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      gapless: { sampleRate: 44100 },
+      preload: 'none',
+      audio: [{ name: 'Worklet Recover', url: '/worklet-error/track.wav' }],
+    });
+    Object.assign(window, { player });
+  });
+
+  await page.locator('#player .aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.25);
+
+  const beforeErrorTime = await page.evaluate(() => {
+    const t = window.player.audio.currentTime;
+    const node = (window as unknown as { __lastWorklet?: AudioWorkletNode }).__lastWorklet;
+    node?.onprocessorerror?.(new ErrorEvent('processorerror'));
+    return t;
+  });
+
+  // Must seamlessly hand off to native playback instead of advancing silently on a dead worklet.
+  await page.waitForFunction(
+    (minTime) =>
+      window.player.audio.currentTime > minTime + 0.15 &&
+      !window.player.audio.paused &&
+      Boolean((window.player.albumAudio as unknown as { native?: HTMLAudioElement }).native),
+    beforeErrorTime,
+    { timeout: 5000 },
+  );
+});
+
+test('spurious 416 seek response does not silently end and skip the track', async ({ page }) => {
+  const track1 = wav(0, rate * 6);
+  const track2 = wav(0, rate * 2);
+
+  await page.route('**/bad-416/track-1.wav', (route) =>
+    route.fulfill({
+      body: track1,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(track1.byteLength),
+      },
+    }),
+  );
+  await page.route('**/bad-416/track-2.wav', (route) =>
+    route.fulfill({
+      body: track2,
+      headers: {
+        'content-type': 'audio/wav',
+        'content-length': String(track2.byteLength),
+      },
+    }),
+  );
+
+  await page.goto('/');
+  await page.evaluate(
+    async ({ prefixBytes, totalLength }) => {
+      const origFetch = window.fetch.bind(window);
+      let seek416Hits = 0;
+      const prefix = new Uint8Array(prefixBytes);
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/bad-416/track-1.wav')) {
+          const headers = new Headers(init?.headers);
+          if (headers.get('Range')) {
+            seek416Hits++;
+            return new Response(null, {
+              status: 416,
+              headers: { 'content-range': `bytes */${totalLength}` },
+            });
+          }
+          // Deliver the first 0.5 s and keep the stream open so seek(2.0) must issue a Range request.
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(prefix.slice());
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'audio/wav',
+              'accept-ranges': 'bytes',
+              'content-length': String(totalLength),
+            },
+          });
+        }
+        return origFetch(input, init);
+      };
+      const modUrl = '/aplayer.mjs';
+      const { default: APlayer } = await import(modUrl);
+      const player = new APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless: { sampleRate: 44100 },
+        preload: 'none',
+        audio: [
+          { name: 'Track 1', url: '/bad-416/track-1.wav' },
+          { name: 'Track 2', url: '/bad-416/track-2.wav' },
+        ],
+      });
+      Object.assign(window, { player, getSeek416Hits: () => seek416Hits });
+    },
+    { prefixBytes: Array.from(track1.subarray(0, 44 + rate)), totalLength: track1.byteLength },
+  );
+
+  await page.locator('#player .aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  // Seek past the cached 0.5 s prefix (and > RANGE_SEEK_REUSE_BYTES = 256 KiB -> seek to 5.0 s).
+  await page.evaluate(() => window.player.seek(5.0));
+  await page.waitForFunction(
+    () => (window as unknown as { getSeek416Hits: () => number }).getSeek416Hits() > 0,
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.waitForTimeout(400);
+  // Must stay on Track 1 (falling back cleanly to native), NEVER silently skip to Track 2!
+  await expect(page.locator('#player .aplayer-title')).toHaveText('Track 1');
+});
+
+test('slow mid-track Range seek past 4s startup budget stays in worklet and hands off gaplessly in playing state', async ({
+  page,
+}) => {
+  const track1 = wav(0, rate * 6);
+  const track2 = wav(0, rate * 3);
+
+  await page.route('**/slow-range/track-2.wav', (route) =>
+    route.fulfill({
+      body: track2,
+      headers: {
+        'content-type': 'audio/wav',
+        'accept-ranges': 'bytes',
+        'content-length': String(track2.byteLength),
+      },
+    }),
+  );
+
+  await page.goto('/');
+  await page.evaluate(
+    async ({ fullBytes, prefixLen }) => {
+      const full = new Uint8Array(fullBytes);
+      const origFetch = window.fetch.bind(window);
+      let rangeHits = 0;
+      const msStates: Array<{ title: string | undefined; state: string }> = [];
+      let currentPb: MediaSessionPlaybackState = 'none';
+      let currentMeta: MediaMetadata | null = null;
+      Object.defineProperty(navigator, 'mediaSession', {
+        configurable: true,
+        value: {
+          get metadata() {
+            return currentMeta;
+          },
+          set metadata(v: MediaMetadata | null) {
+            currentMeta = v;
+          },
+          get playbackState() {
+            return currentPb;
+          },
+          set playbackState(v: MediaSessionPlaybackState) {
+            currentPb = v;
+            msStates.push({ title: currentMeta?.title, state: v });
+          },
+          setPositionState() {},
+          setActionHandler() {},
+        },
+      });
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('/slow-range/track-1.wav')) {
+          const range = new Headers(init?.headers).get('Range');
+          if (range) {
+            rangeHits++;
+            const match = /bytes=(\d+)-/.exec(range);
+            const start = match ? Number(match[1]) : 0;
+            // Exceed STARTUP_STALL_MS (4000ms) while staying within STREAM_STALL_MS (12000ms),
+            // honoring AbortSignal so a premature 4s timeout fails this test reliably.
+            await new Promise<void>((resolve, reject) => {
+              const signal = init?.signal;
+              if (signal?.aborted) {
+                reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                return;
+              }
+              const onAbort = () => {
+                clearTimeout(timer);
+                reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+              };
+              const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+              }, 4300);
+              signal?.addEventListener('abort', onAbort, { once: true });
+            });
+            const slice = full.subarray(start);
+            return new Response(slice, {
+              status: 206,
+              headers: {
+                'content-type': 'audio/wav',
+                'accept-ranges': 'bytes',
+                'content-range': `bytes ${start}-${full.byteLength - 1}/${full.byteLength}`,
+                'content-length': String(slice.byteLength),
+              },
+            });
+          }
+          // Deliver prefix and stall so the tail seek must issue a Range request.
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(full.subarray(0, prefixLen).slice());
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'audio/wav',
+              'accept-ranges': 'bytes',
+              'content-length': String(full.byteLength),
+            },
+          });
+        }
+        return origFetch(input, init);
+      };
+      const modUrl = '/aplayer.mjs';
+      const { default: APlayer } = await import(modUrl);
+      const player = new APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless: { sampleRate: 44100 },
+        loop: 'none',
+        preload: 'none',
+        audio: [
+          { name: 'Track 1', url: '/slow-range/track-1.wav' },
+          { name: 'Track 2', url: '/slow-range/track-2.wav' },
+        ],
+      });
+      let gaplessAdoptOnSwitch = false;
+      player.on('emptied', () => {
+        if (player.albumAudio?.isGaplessTransition) gaplessAdoptOnSwitch = true;
+      });
+      Object.assign(window, {
+        player,
+        getSlowRangeReport: () => ({
+          rangeHits,
+          gaplessAdoptOnSwitch,
+          paused: player.paused,
+          playbackState: navigator.mediaSession.playbackState,
+          title: navigator.mediaSession.metadata?.title,
+          msStates: [...msStates],
+        }),
+      });
+    },
+    { fullBytes: Array.from(track1), prefixLen: 44 + rate },
+  );
+
+  await page.locator('#player .aplayer-button').click();
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.1);
+  // Seek to uncached tail (> RANGE_SEEK_REUSE_BYTES past prefix)
+  await page.evaluate(() => window.player.seek(5.2));
+  await expect(page.locator('#player .aplayer-title')).toHaveText('Track 2', { timeout: 15000 });
+  await page.waitForFunction(() => window.player.audio.currentTime > 0.2, undefined, {
+    timeout: 5000,
+  });
+
+  const report = await page.evaluate(() =>
+    (
+      window as unknown as {
+        getSlowRangeReport: () => {
+          rangeHits: number;
+          gaplessAdoptOnSwitch: boolean;
+          paused: boolean;
+          playbackState: string;
+          title: string | undefined;
+          msStates: Array<{ title: string | undefined; state: string }>;
+        };
+      }
+    ).getSlowRangeReport(),
+  );
+  expect(report.rangeHits).toBe(1);
+  expect(report.gaplessAdoptOnSwitch).toBe(true);
+  expect(report.paused).toBe(false);
+  expect(report.playbackState).toBe('playing');
+  expect(report.title).toBe('Track 2');
+  expect(report.msStates.filter((s) => s.title === 'Track 2').map((s) => s.state)).not.toContain(
+    'paused',
+  );
+});

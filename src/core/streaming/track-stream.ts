@@ -7,8 +7,12 @@ import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './ty
 import { decodePcmPacket } from './wav-demuxer';
 
 export class AudioHttpError extends Error {
-  constructor(readonly status: number) {
+  readonly status: number;
+  readonly contentRange?: string;
+  constructor(status: number, contentRange?: string) {
     super(`Audio HTTP ${status}`);
+    this.status = status;
+    this.contentRange = contentRange;
   }
 }
 
@@ -46,10 +50,17 @@ export interface TrackStreamCallbacks {
   getQueuedFrames: () => number;
   /** Current audible playback position in seconds (used when re-seeking after a version change). */
   getPlaybackTime?: () => number;
+  /**
+   * Optional hook invoked at EOF so a matching-rate successor can adopt this stream's
+   * live FIR resampler state (phase & filter history) for click-free album transitions.
+   * Return `true` if adopted (caller skips `resampler.flush()`).
+   */
+  takeResampler?: (resampler: StreamingResampler) => boolean;
 }
 
 const STARTUP_STALL_MS = 4000;
 const STREAM_STALL_MS = 12000;
+const DECODE_STALL_MS = 5000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
 const HIGH_WATER_SECONDS = 6;
 const LOW_WATER_SECONDS = 2.5;
@@ -181,6 +192,7 @@ export class TrackStream {
   private downloadReachedEof = false;
   private downloadEofOffset = 0;
   private downloadError?: unknown;
+  private versionRestarts = 0;
   private tailTransportError?: unknown;
   private decodeOffset = 0;
   private pendingVersionReseek?: number;
@@ -188,10 +200,20 @@ export class TrackStream {
 
   private prebuffer: Float32Array[][] = [];
   private prebufferedFrames = 0;
+  /** True when `prebuffer` holds unresampled source-rate stereo chunks for seamless resampler handoff. */
+  private prebufferRaw = false;
+  /** False once a mid-preload rate change forced eager resampling into target-rate chunks. */
+  private canDeferPreloadResample = true;
+  /** True when a preloaded stream reached EOF before activation and still owes a final resampler flush. */
+  private pendingResamplerFlush = false;
   private decodeWakeResolver: (() => void) | null = null;
   private downloadWakeResolver: (() => void) | null = null;
   private dataWakeResolver: (() => void) | null = null;
 
+  /** Actual decoded PCM sample rate (may differ from container `format.sampleRate`, e.g. HE-AAC SBR 2x). */
+  private pcmSampleRate = 0;
+  /** Trailing padding trim in decoded PCM sample units (scaled alongside `pcmSampleRate`). */
+  private pcmTrimEnd = 0;
   private decodedSourceFrames = 0;
   private contiguousDecodedFrames = 0;
   private decodingFromStart = true;
@@ -256,7 +278,8 @@ export class TrackStream {
     if (!fmt || !this.decodingFromStart || this.contiguousAvailableEnd(0) < this.decodeOffset) {
       return 0;
     }
-    return this.contiguousDecodedFrames / fmt.sampleRate;
+    const rate = this.pcmSampleRate || fmt.sampleRate;
+    return this.contiguousDecodedFrames / rate;
   }
 
   private expectedCacheVersion(): number | undefined {
@@ -390,6 +413,18 @@ export class TrackStream {
    */
   private restartForVersionChange(newVersion: number, reseekSeconds?: number): void {
     if (this.aborted || this.failed) return;
+    if (++this.versionRestarts > 2) {
+      const err = new UnsupportedStreamError('Server returned inconsistent resource versions');
+      this.failed = true;
+      ++this.streamGen;
+      this.stopDownload();
+      this.abortDecodeController();
+      this.closeDecoder();
+      this.releaseCacheHandles();
+      this.readyReject(err);
+      this.callbacks.onError(err);
+      return;
+    }
     this.cacheVersion = newVersion;
     const dGen = ++this.downloadGen;
     this.downloadActive = false;
@@ -409,8 +444,13 @@ export class TrackStream {
     this.syncedDemuxerFormat = null;
     this.exactDurationConfirmed = false;
     this.resampler = null;
+    this.pcmSampleRate = 0;
+    this.pcmTrimEnd = 0;
     this.prebuffer = [];
     this.prebufferedFrames = 0;
+    this.prebufferRaw = false;
+    this.canDeferPreloadResample = true;
+    this.pendingResamplerFlush = false;
     this.trimStartRemaining = 0;
     this.trimEndWindow = [];
     this.trimEndWindowFrames = 0;
@@ -507,30 +547,101 @@ export class TrackStream {
     this.callbacks = callbacks;
   }
 
+  canAdoptResampler(resampler: StreamingResampler): boolean {
+    return Boolean(
+      this.mode === 'preload' &&
+        !this.aborted &&
+        !this.failed &&
+        this.resampler &&
+        !this.resampler.isPassthrough &&
+        this.canDeferPreloadResample &&
+        (this.prebufferRaw || this.prebuffer.length === 0) &&
+        resampler.sourceRate === this.resampler.sourceRate &&
+        resampler.targetRate === this.resampler.targetRate &&
+        resampler.channels === this.resampler.channels,
+    );
+  }
+
+  /**
+   * Peek up to `neededFrames` leading raw source-rate stereo samples from a preloaded stream
+   * so the predecessor can finish emitting its own final resampled samples under its own trackId.
+   */
+  peekLeadingPcm(neededFrames: number): Float32Array[] | null {
+    if (!this.prebufferRaw || this.prebuffer.length === 0 || neededFrames <= 0) return null;
+    const chCount = this.resampler?.channels ?? this.prebuffer[0]?.length ?? 0;
+    if (chCount === 0) return null;
+    let available = 0;
+    for (const chunk of this.prebuffer) {
+      available += chunk[0]?.length ?? 0;
+      if (available >= neededFrames) break;
+    }
+    if (available < neededFrames && !this.finished) return null;
+    const take = Math.min(available, neededFrames);
+    const out: Float32Array[] = [];
+    for (let c = 0; c < chCount; c++) out.push(new Float32Array(take));
+    let written = 0;
+    for (const chunk of this.prebuffer) {
+      const len = chunk[0]?.length ?? 0;
+      const copy = Math.min(len, take - written);
+      if (copy <= 0) break;
+      if (chunk.length !== chCount) return null;
+      for (let c = 0; c < chCount; c++) {
+        out[c].set(chunk[c].subarray(0, copy), written);
+      }
+      written += copy;
+      if (written >= take) break;
+    }
+    return out;
+  }
+
   /**
    * Promote a preloading stream into active worklet output: flushes any
-   * prebuffered PCM immediately, notifies end if already complete, and wakes
-   * the network reader to continue streaming progressively.
+   * prebuffered PCM immediately (optionally adopting the predecessor's live FIR
+   * resampler state for seamless album boundaries), notifies end if already
+   * complete, and wakes the network reader to continue streaming progressively.
    */
-  activate(): void {
+  activate(inheritedResampler?: StreamingResampler): void {
     if (this.mode === 'active') {
       this.wake();
       return;
     }
+    if (inheritedResampler && this.canAdoptResampler(inheritedResampler)) {
+      this.resampler = inheritedResampler;
+    }
+    const rawPrebuffer = this.prebufferRaw;
+    this.prebufferRaw = false;
     this.mode = 'active';
     this.pausedByUser = false;
     while (this.prebuffer.length > 0) {
       const chunk = this.prebuffer.shift();
       if (!chunk) break;
-      const frames = chunk[0]?.length ?? 0;
-      this.prebufferedFrames -= frames;
+      const outChunk = rawPrebuffer && this.resampler ? this.resampler.process(chunk) : chunk;
+      const frames = outChunk[0]?.length ?? 0;
       if (frames > 0) {
+        if (rawPrebuffer) this.emittedOutputFrames += frames;
         this.emittedToCallback = true;
-        this.callbacks.onPcm(chunk, frames);
+        this.callbacks.onPcm(outChunk, frames);
       }
     }
     this.prebufferedFrames = 0;
     if (this.finished) {
+      if (this.pendingResamplerFlush) {
+        this.pendingResamplerFlush = false;
+        const handedOff = Boolean(
+          this.resampler &&
+            !this.resampler.isPassthrough &&
+            this.callbacks.takeResampler?.(this.resampler),
+        );
+        if (!handedOff) {
+          const tail = this.resampler?.flush();
+          if (tail && (tail[0]?.length ?? 0) > 0) {
+            const outFrames = tail[0].length;
+            this.emittedOutputFrames += outFrames;
+            this.emittedToCallback = true;
+            this.callbacks.onPcm(tail, outFrames);
+          }
+        }
+      }
       this.callbacks.onEnd();
     } else {
       this.wake();
@@ -599,15 +710,20 @@ export class TrackStream {
     this.resampler?.reset();
     this.prebuffer = [];
     this.prebufferedFrames = 0;
+    this.prebufferRaw = false;
+    this.canDeferPreloadResample = true;
+    this.pendingResamplerFlush = false;
     this.trimEndWindow = [];
     this.trimEndWindowFrames = 0;
     this.finished = false;
     this.failed = false;
 
+    const pcmScale =
+      this.pcmSampleRate > 0 && fmt.sampleRate > 0 ? this.pcmSampleRate / fmt.sampleRate : 1;
     const actualStartSample = Math.max(0, plan.targetSample);
     this.trimStartRemaining =
-      Math.max(0, plan.targetSample - plan.streamSample) + this.decoderDelay;
-    this.decodedSourceFrames = actualStartSample;
+      Math.round(Math.max(0, plan.targetSample - plan.streamSample) * pcmScale) + this.decoderDelay;
+    this.decodedSourceFrames = Math.round(actualStartSample * pcmScale);
     this.decodingFromStart = plan.byteOffset <= fmt.dataOffset && actualStartSample === 0;
     this.contiguousDecodedFrames = 0;
     this.emittedOutputFrames = Math.round(
@@ -683,6 +799,9 @@ export class TrackStream {
     this.closeDecoder();
     this.prebuffer = [];
     this.prebufferedFrames = 0;
+    this.prebufferRaw = false;
+    this.canDeferPreloadResample = true;
+    this.pendingResamplerFlush = false;
     this.releaseCacheHandles();
     if (!this.hasProducedAudio) {
       this.readyReject(new DOMException('Aborted', 'AbortError'));
@@ -847,7 +966,12 @@ export class TrackStream {
 
     try {
       const response = await fetch(url, { ...init, signal: stallController.signal });
-      if (!response.ok) throw new AudioHttpError(response.status);
+      if (!response.ok) {
+        throw new AudioHttpError(
+          response.status,
+          response.headers.get('content-range') ?? undefined,
+        );
+      }
       settled = true;
       return response;
     } catch (error) {
@@ -1018,17 +1142,46 @@ export class TrackStream {
             return;
           }
           if (error instanceof AudioHttpError && error.status === 416 && state.position > 0) {
-            // Nothing left at or past this Range offset: treat as EOF instead of a fatal error.
-            this.downloadReachedEof = true;
-            this.downloadEofOffset = state.position;
-            if (state.position > startOffset) {
-              this.confirmedLength = state.position;
-              const ver = this.expectedCacheVersion();
-              this.cache.markEof(this.cacheKey, state.position, ver);
+            const rangeMatch = /^bytes\s+\*\/(\d+)$/i.exec((error.contentRange ?? '').trim());
+            const parsedTotal = rangeMatch ? Number(rangeMatch[1]) : undefined;
+            const reportedTotal =
+              parsedTotal !== undefined && Number.isSafeInteger(parsedTotal)
+                ? parsedTotal
+                : undefined;
+            if (reportedTotal !== undefined) {
+              const prevVer = this.cacheVersion;
+              const metaRes = this.cache.updateMeta(
+                this.cacheKey,
+                { contentLength: reportedTotal },
+                this.expectedCacheVersion(),
+              );
+              if (
+                metaRes.stale ||
+                (prevVer > 0 && metaRes.changed && metaRes.version !== prevVer)
+              ) {
+                this.restartForVersionChange(
+                  metaRes.version,
+                  this.reseekPositionForVersionChange(),
+                );
+                return;
+              }
+              this.confirmedLength = reportedTotal;
             }
-            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
-            this.wakeData();
-            return;
+            const eofAt = reportedTotal ?? this.confirmedLength;
+            const confirmedEof = eofAt !== undefined && state.position >= eofAt;
+            if (confirmedEof) {
+              const finalLength = eofAt;
+              this.downloadReachedEof = true;
+              this.downloadEofOffset = finalLength;
+              if (finalLength > 0) {
+                this.confirmedLength = finalLength;
+                const ver = this.expectedCacheVersion();
+                this.cache.markEof(this.cacheKey, finalLength, ver);
+              }
+              if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+              this.wakeData();
+              return;
+            }
           }
           if (state.position > before) resumes = 0;
           const resumable =
@@ -1075,7 +1228,9 @@ export class TrackStream {
   ): Promise<void> {
     const controller = new AbortController();
     this.downloadController = controller;
+    let response: Response | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let completed = false;
     const transport = <T>(promise: Promise<T>): Promise<T> =>
       promise.catch((error: unknown) => {
         state.transportError = error;
@@ -1088,8 +1243,10 @@ export class TrackStream {
       let ranged = state.position > 0 && this.acceptRanges !== false;
       if (ranged) headers.Range = `bytes=${state.position}-`;
 
-      const headerTimeout = this.foreground && !resuming ? STARTUP_STALL_MS : STREAM_STALL_MS;
-      let response: Response;
+      // Only initial track startup uses the tight 4s timeout so broken/CORS URLs fail over fast;
+      // mid-track Range seeks and reconnects on an already-working stream use the full 12s budget.
+      const headerTimeout =
+        this.foreground && !this.hasProducedAudio && !resuming ? STARTUP_STALL_MS : STREAM_STALL_MS;
       try {
         response = await transport(
           this.fetchWithFallback({ headers }, controller, headerTimeout, ranged),
@@ -1136,15 +1293,39 @@ export class TrackStream {
       }
 
       let bodyStart = 0;
+      let rangeExpectedEnd: number | undefined;
       let confirmedResponseLength: number | undefined;
       let wireResponseLength: number | undefined;
       if (!compressed) {
         if (response.status === 206) {
-          const range = /bytes\s+(\d+)-\d+\/(\d+|\*)/i.exec(
-            response.headers.get('content-range') ?? '',
-          );
-          bodyStart = range ? Number(range[1]) : ranged ? state.position : 0;
-          if (range && range[2] !== '*') confirmedResponseLength = Number(range[2]);
+          const contentRangeHeader = response.headers.get('content-range');
+          if (contentRangeHeader !== null && contentRangeHeader.trim() !== '') {
+            const range = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRangeHeader.trim());
+            if (!range) {
+              throw new UnsupportedStreamError(
+                `Invalid Content-Range header on 206: ${contentRangeHeader}`,
+              );
+            }
+            bodyStart = Number(range[1]);
+            const rangeEnd = Number(range[2]);
+            if (rangeEnd < bodyStart) {
+              throw new UnsupportedStreamError(
+                `Invalid Content-Range bounds on 206: ${contentRangeHeader}`,
+              );
+            }
+            rangeExpectedEnd = rangeEnd + 1;
+            if (range[3] !== '*') {
+              const total = Number(range[3]);
+              if (!Number.isFinite(total) || rangeEnd >= total) {
+                throw new UnsupportedStreamError(
+                  `Invalid Content-Range total on 206: ${contentRangeHeader}`,
+                );
+              }
+              confirmedResponseLength = total;
+            }
+          } else {
+            bodyStart = ranged ? state.position : 0;
+          }
         } else {
           // Inspect Content-Length on every uncompressed 200 (including Range fallbacks)
           // so a changed resource length triggers a clean version bump before skipping prefix.
@@ -1212,8 +1393,12 @@ export class TrackStream {
             this.syncedDemuxerFormat = null;
             this.exactDurationConfirmed = false;
             this.resampler = null;
+            this.pcmSampleRate = 0;
+            this.pcmTrimEnd = 0;
             this.prebuffer = [];
             this.prebufferedFrames = 0;
+            this.prebufferRaw = false;
+            this.pendingResamplerFlush = false;
             this.trimStartRemaining = 0;
             this.trimEndWindow = [];
             this.trimEndWindowFrames = 0;
@@ -1262,6 +1447,11 @@ export class TrackStream {
         state.position += slice.byteLength;
         this.downloadPosition = state.position;
         dlHandle.position = state.position;
+        if (rangeExpectedEnd !== undefined && state.position > rangeExpectedEnd) {
+          throw new UnsupportedStreamError(
+            'Server returned more bytes than declared in Content-Range',
+          );
+        }
         if (
           (this.confirmedLength !== undefined && state.position > this.confirmedLength) ||
           (wireResponseLength !== undefined &&
@@ -1283,6 +1473,7 @@ export class TrackStream {
           if (!this.storeChunk(chunkOffset, slice, dGen)) return;
           this.wakeData();
         }
+        completed = true;
         return;
       }
 
@@ -1316,6 +1507,7 @@ export class TrackStream {
               this.expectedCacheVersion(),
             );
           }
+          completed = true;
           return;
         }
 
@@ -1333,6 +1525,11 @@ export class TrackStream {
         state.position += chunk.byteLength;
         this.downloadPosition = state.position;
         dlHandle.position = state.position;
+        if (rangeExpectedEnd !== undefined && state.position > rangeExpectedEnd) {
+          throw new UnsupportedStreamError(
+            'Server returned more bytes than declared in Content-Range',
+          );
+        }
         if (
           (this.confirmedLength !== undefined && state.position > this.confirmedLength) ||
           (this.wireContentLength !== undefined && state.position > this.wireContentLength)
@@ -1353,12 +1550,13 @@ export class TrackStream {
         if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
       }
     } finally {
+      if (!completed && !controller.signal.aborted) {
+        controller.abort();
+      }
       if (reader) {
-        try {
-          await reader.cancel();
-        } catch {
-          /* Reader already closed. */
-        }
+        void reader.cancel().catch(() => {});
+      } else if (!completed && response?.body) {
+        void response.body.cancel().catch(() => {});
       }
       if (this.downloadController === controller) this.downloadController = undefined;
     }
@@ -1767,6 +1965,8 @@ export class TrackStream {
       };
     }
     this.format = fmt;
+    this.pcmSampleRate = fmt.sampleRate;
+    this.pcmTrimEnd = fmt.trimEnd;
     this.trimStartRemaining = fmt.trimStart;
     this.resampler = new StreamingResampler(
       fmt.sampleRate,
@@ -1816,6 +2016,124 @@ export class TrackStream {
       output: (audioData) => {
         try {
           if (this.aborted || gen !== this.streamGen) return;
+          const actualRate = audioData.sampleRate;
+          if (actualRate > 0 && this.format && actualRate !== this.pcmSampleRate) {
+            const baseRate = this.pcmSampleRate || this.format.sampleRate;
+            const scale = baseRate > 0 ? actualRate / baseRate : 1;
+            // Release only the portion of the held trim window genuinely displaced past pcmTrimEnd
+            // by the incoming packet's post-trimStart frames, and resample any remaining held frames
+            // onto the new sample-rate grid so valid audio is never dropped across a rate change.
+            const effectiveIncoming = Math.max(
+              0,
+              audioData.numberOfFrames - Math.round(this.trimStartRemaining * scale),
+            );
+            if (this.trimEndWindow.length > 0 && effectiveIncoming > 0) {
+              const incomingAtOldRate = Math.floor(effectiveIncoming / scale);
+              let toRelease = Math.min(
+                this.trimEndWindowFrames,
+                Math.max(0, this.trimEndWindowFrames + incomingAtOldRate - this.pcmTrimEnd),
+              );
+              while (toRelease > 0 && this.trimEndWindow.length > 0) {
+                if (this.aborted || gen !== this.streamGen) return;
+                const head = this.trimEndWindow[0];
+                const headLen = head[0]?.length ?? 0;
+                if (headLen <= toRelease) {
+                  this.trimEndWindow.shift();
+                  this.trimEndWindowFrames -= headLen;
+                  toRelease -= headLen;
+                  if (headLen > 0) this.emitValidPcm(head, headLen);
+                } else {
+                  const emitPart = sliceChannels(head, 0, toRelease);
+                  this.trimEndWindow[0] = sliceChannels(head, toRelease, headLen);
+                  this.trimEndWindowFrames -= toRelease;
+                  this.emitValidPcm(emitPart, toRelease);
+                  toRelease = 0;
+                }
+              }
+              if (this.aborted || gen !== this.streamGen) return;
+            }
+            const preservedWindow: Float32Array[][] = [];
+            let preservedFrames = 0;
+            if (this.trimEndWindow.length > 0) {
+              const chCount = this.trimEndWindow[0].length;
+              const conv = new StreamingResampler(baseRate, actualRate, chCount);
+              for (const held of this.trimEndWindow) {
+                const resampled = conv.process(held);
+                const len = resampled[0]?.length ?? 0;
+                if (len > 0) {
+                  preservedWindow.push(resampled);
+                  preservedFrames += len;
+                }
+              }
+              const tail = conv.flush();
+              const tailLen = tail?.[0]?.length ?? 0;
+              if (tail && tailLen > 0) {
+                preservedWindow.push(tail);
+                preservedFrames += tailLen;
+              }
+            }
+            if (this.prebuffer.length > 0) {
+              this.canDeferPreloadResample = false;
+            }
+            if (this.mode === 'preload' && this.resampler) {
+              if (this.prebufferRaw && this.prebuffer.length > 0) {
+                // Convert already-buffered chunks at the previous sample rate before rebuilding the resampler.
+                const converted: Float32Array[][] = [];
+                let convertedFrames = 0;
+                for (const rawChunk of this.prebuffer) {
+                  const resampled = this.resampler.process(rawChunk);
+                  const len = resampled[0]?.length ?? 0;
+                  if (len > 0) {
+                    converted.push(resampled);
+                    convertedFrames += len;
+                  }
+                }
+                this.prebuffer = converted;
+                this.prebufferedFrames = convertedFrames;
+                this.emittedOutputFrames += convertedFrames;
+                this.prebufferRaw = false;
+              }
+              const flushed = this.resampler.flush();
+              if (flushed && (flushed[0]?.length ?? 0) > 0) {
+                const outFrames = flushed[0].length;
+                this.prebuffer.push(flushed);
+                this.prebufferedFrames += outFrames;
+                this.emittedOutputFrames += outFrames;
+                if (!this.hasProducedAudio) {
+                  this.hasProducedAudio = true;
+                  this.readyResolve();
+                }
+              }
+            } else if (this.mode === 'active' && this.resampler) {
+              const flushed = this.resampler.flush();
+              if (flushed && (flushed[0]?.length ?? 0) > 0) {
+                const outFrames = flushed[0].length;
+                this.emittedOutputFrames += outFrames;
+                if (!this.hasProducedAudio) {
+                  this.hasProducedAudio = true;
+                  this.readyResolve();
+                }
+                this.emittedToCallback = true;
+                this.callbacks.onPcm(flushed, outFrames);
+              }
+            }
+            if (this.aborted || gen !== this.streamGen) return;
+            this.pcmSampleRate = actualRate;
+            this.trimStartRemaining = Math.round(this.trimStartRemaining * scale);
+            this.pcmTrimEnd =
+              this.format.sampleRate > 0
+                ? Math.round((this.format.trimEnd * actualRate) / this.format.sampleRate)
+                : Math.round(this.pcmTrimEnd * scale);
+            this.decodedSourceFrames = Math.round(this.decodedSourceFrames * scale);
+            this.contiguousDecodedFrames = Math.round(this.contiguousDecodedFrames * scale);
+            this.trimEndWindow = preservedWindow;
+            this.trimEndWindowFrames = preservedFrames;
+            this.resampler = new StreamingResampler(
+              actualRate,
+              this.targetSampleRate,
+              Math.min(2, audioData.numberOfChannels || this.format.channels),
+            );
+          }
           const pcm = downmixToStereo(extractAudioData(audioData));
           this.handleDecodedPcm(pcm, gen);
         } finally {
@@ -1841,6 +2159,95 @@ export class TrackStream {
     this.decoder = decoder;
   }
 
+  private waitDecoderQueue(decoder: AudioDecoder, gen: number): Promise<void> {
+    const signal = this.decodeController?.signal;
+    if (
+      this.aborted ||
+      gen !== this.streamGen ||
+      signal?.aborted ||
+      decoder.state !== 'configured' ||
+      decoder.decodeQueueSize <= 32
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
+        clearTimeout(pollTimer);
+        decoder.removeEventListener?.('dequeue', onDequeue);
+        signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onDequeue = () => {
+        if (
+          this.aborted ||
+          gen !== this.streamGen ||
+          decoder.state !== 'configured' ||
+          decoder.decodeQueueSize <= 32
+        ) {
+          finish();
+        }
+      };
+      const onAbort = () => finish();
+      const stallTimer = setTimeout(() => {
+        finish(new StreamStallError('AudioDecoder queue stalled'));
+      }, DECODE_STALL_MS);
+      const schedulePoll = () => {
+        pollTimer = setTimeout(() => {
+          if (
+            this.aborted ||
+            gen !== this.streamGen ||
+            decoder.state !== 'configured' ||
+            decoder.decodeQueueSize <= 32
+          ) {
+            finish();
+            return;
+          }
+          schedulePoll();
+        }, 25);
+      };
+      decoder.addEventListener?.('dequeue', onDequeue);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (decoder.decodeQueueSize <= 32) {
+        finish();
+        return;
+      }
+      schedulePoll();
+    });
+  }
+
+  private flushDecoderWithTimeout(decoder: AudioDecoder, gen: number): Promise<void> {
+    const signal = this.decodeController?.signal;
+    if (
+      this.aborted ||
+      gen !== this.streamGen ||
+      signal?.aborted ||
+      decoder.state !== 'configured'
+    ) {
+      return Promise.resolve();
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    return Promise.race([
+      decoder.flush(),
+      new Promise<void>((resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new StreamStallError('AudioDecoder flush stalled'));
+        }, DECODE_STALL_MS);
+        onAbort = () => resolve();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]).finally(() => {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    });
+  }
+
   private async decodePackets(packets: DemuxedPacket[], gen: number): Promise<void> {
     const fmt = this.format;
     if (!fmt) return;
@@ -1859,8 +2266,8 @@ export class TrackStream {
 
     for (const pkt of packets) {
       if (this.aborted || gen !== this.streamGen) return;
-      while (decoder.decodeQueueSize > 32 && !this.aborted && gen === this.streamGen) {
-        await new Promise((resolve) => setTimeout(resolve, 4));
+      if (decoder.decodeQueueSize > 32) {
+        await this.waitDecoderQueue(decoder, gen);
       }
       if (this.aborted || gen !== this.streamGen || decoder.state !== 'configured') return;
       decoder.decode(
@@ -1893,11 +2300,12 @@ export class TrackStream {
     }
 
     // Hold back a trailing window when encoder padding (`trimEnd`) must be discarded at EOF.
-    if (fmt.trimEnd > 0) {
+    const trimEnd = this.pcmTrimEnd;
+    if (trimEnd > 0) {
       this.trimEndWindow.push(slice);
       this.trimEndWindowFrames += frames;
-      while (this.trimEndWindowFrames > fmt.trimEnd && this.trimEndWindow.length > 0) {
-        const excess = this.trimEndWindowFrames - fmt.trimEnd;
+      while (this.trimEndWindowFrames > trimEnd && this.trimEndWindow.length > 0) {
+        const excess = this.trimEndWindowFrames - trimEnd;
         const head = this.trimEndWindow[0];
         const headLen = head[0].length;
         if (headLen <= excess) {
@@ -1922,6 +2330,29 @@ export class TrackStream {
     if (!fmt || sourceFrames === 0) return;
     this.decodedSourceFrames += sourceFrames;
     if (this.decodingFromStart) this.contiguousDecodedFrames += sourceFrames;
+
+    // Defer non-passthrough FIR resampling while preloading so a matching-rate successor
+    // can adopt the predecessor's live resampler state on activate() for click-free seams.
+    if (
+      this.mode === 'preload' &&
+      this.canDeferPreloadResample &&
+      this.resampler &&
+      !this.resampler.isPassthrough
+    ) {
+      this.prebufferRaw = true;
+      this.prebuffer.push(channels);
+      const srcRate = this.pcmSampleRate || fmt.sampleRate;
+      this.prebufferedFrames += Math.max(
+        1,
+        Math.round((sourceFrames * this.targetSampleRate) / srcRate),
+      );
+      if (!this.hasProducedAudio) {
+        this.hasProducedAudio = true;
+        this.readyResolve();
+      }
+      this.callbacks.onProgress(this.bufferedSeconds);
+      return;
+    }
 
     const outChannels = this.resampler ? this.resampler.process(channels) : channels;
     const outFrames = outChannels[0]?.length ?? 0;
@@ -1966,7 +2397,7 @@ export class TrackStream {
     }
     if (this.aborted || this.failed || gen !== this.streamGen) return;
     if (this.decoder && this.decoder.state === 'configured') {
-      await this.decoder.flush();
+      await this.flushDecoderWithTimeout(this.decoder, gen);
     }
     if (this.aborted || this.failed || gen !== this.streamGen) return;
 
@@ -1974,42 +2405,21 @@ export class TrackStream {
     this.trimEndWindow = [];
     this.trimEndWindowFrames = 0;
 
-    // Flush resampler lookahead samples.
-    const resampledTail = this.resampler?.flush();
-    if (resampledTail && (resampledTail[0]?.length ?? 0) > 0) {
-      const outFrames = resampledTail[0].length;
-      this.emittedOutputFrames += outFrames;
-      if (!this.hasProducedAudio) {
-        this.hasProducedAudio = true;
-        this.readyResolve();
-      }
-      if (this.mode === 'preload') {
-        this.prebuffer.push(resampledTail);
-        this.prebufferedFrames += outFrames;
-      } else {
-        this.emittedToCallback = true;
-        this.callbacks.onPcm(resampledTail, outFrames);
-      }
-    }
-
     if (!this.format) {
       throw new UnsupportedStreamError('Stream ended without valid audio format');
-    }
-    if (!this.hasProducedAudio) {
-      this.hasProducedAudio = true;
-      this.readyResolve();
     }
 
     // Refine exact duration only after a continuous decode from the beginning of the track;
     // approximate seeks seed `decodedSourceFrames` from an estimate and must not overwrite duration.
     if (decodeFromOrigin) {
-      const exactDuration = this.decodedSourceFrames / this.format.sampleRate;
+      const pcmRate = this.pcmSampleRate || this.format.sampleRate;
+      const exactDuration = this.decodedSourceFrames / pcmRate;
       if (exactDuration > 0) {
         this.exactDurationConfirmed = true;
         if (exactDuration !== this.format.duration) {
           this.format = {
             ...this.format,
-            totalFrames: this.decodedSourceFrames,
+            totalFrames: Math.round(exactDuration * this.format.sampleRate),
             duration: exactDuration,
           };
           this.callbacks.onFormat(this.format);
@@ -2017,6 +2427,48 @@ export class TrackStream {
       }
     }
     if (this.aborted || this.failed || gen !== this.streamGen) return;
+
+    if (
+      this.mode === 'preload' &&
+      this.canDeferPreloadResample &&
+      this.resampler &&
+      !this.resampler.isPassthrough
+    ) {
+      // Hold final FIR flush until activation so this short preloaded track can adopt
+      // the predecessor's resampler state first.
+      this.pendingResamplerFlush = true;
+    } else {
+      const handedOff = Boolean(
+        this.mode === 'active' &&
+          this.resampler &&
+          !this.resampler.isPassthrough &&
+          this.callbacks.takeResampler?.(this.resampler),
+      );
+      if (!handedOff) {
+        // Flush resampler lookahead samples.
+        const resampledTail = this.resampler?.flush();
+        if (resampledTail && (resampledTail[0]?.length ?? 0) > 0) {
+          const outFrames = resampledTail[0].length;
+          this.emittedOutputFrames += outFrames;
+          if (!this.hasProducedAudio) {
+            this.hasProducedAudio = true;
+            this.readyResolve();
+          }
+          if (this.mode === 'preload') {
+            this.prebuffer.push(resampledTail);
+            this.prebufferedFrames += outFrames;
+          } else {
+            this.emittedToCallback = true;
+            this.callbacks.onPcm(resampledTail, outFrames);
+          }
+        }
+      }
+    }
+
+    if (!this.hasProducedAudio) {
+      this.hasProducedAudio = true;
+      this.readyResolve();
+    }
 
     this.finished = true;
     this.closeDecoder();

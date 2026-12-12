@@ -7,6 +7,14 @@ let publishedTrack: NormalizedTrack | null = null;
 const playing = new Set<APlayer>();
 /** Tracks players whose `playing` activation was deferred across a synchronous gapless handoff. */
 const deferredPlaying = new Set<APlayer>();
+/**
+ * Players switching tracks while the user intends playback to continue (a manual skip or a
+ * cold, non-gapless advance). The system card keeps `playing` and a single cleared clock until
+ * the new track actually sounds, instead of flashing `paused` and republishing the clock.
+ */
+const switching = new Set<APlayer>();
+/** Whether the last `setPositionState` call cleared the clock (avoids redundant OS redraws). */
+let positionCleared = false;
 
 /** Delay before committing a trailing `fastSeek` scrub when a platform omits the final release event. */
 const FAST_SEEK_COMMIT_MS = 180;
@@ -18,6 +26,8 @@ const SEEK_TOLERANCE = 0.02;
 const TIMER_COMMIT_DEDUP_MS = 2500;
 /** Max playback drift in seconds from a timer-committed target for a trailing release to be deduplicated. */
 const TIMER_COMMIT_POSITION_TOLERANCE = 0.35;
+/** Minimum clock drift in seconds before republishing setPositionState during steady playback. */
+const POSITION_DRIFT_THRESHOLD = 0.5;
 let pendingFastSeek:
   | { player: APlayer; track: NormalizedTrack | null; time: number; timer: number }
   | undefined;
@@ -30,6 +40,18 @@ let lastSeek:
   | undefined;
 let lastTimerCommit:
   | { player: APlayer; track: NormalizedTrack | null; time: number; at: number }
+  | undefined;
+let lastPositionState:
+  | {
+      player: APlayer;
+      track: NormalizedTrack | null;
+      duration: number;
+      position: number;
+      playbackRate: number;
+      playing: boolean;
+      switching: boolean;
+      at: number;
+    }
   | undefined;
 
 function clearSeekHistory(player: APlayer) {
@@ -51,8 +73,18 @@ export function syncMediaSessionClock(player: APlayer) {
   if (!isGaplessHandoff(player)) syncClock(player);
 }
 
+/** The user-visible play intent ended without a media `pause` (e.g. a rejected `play()` or custom source pause). */
+export function endMediaSessionSwitch(player: APlayer) {
+  const wasActive =
+    switching.delete(player) || playing.delete(player) || deferredPlaying.delete(player);
+  if (!wasActive || owner !== player) return;
+  const previous = [...playing].pop();
+  if (previous) activate(previous);
+  else syncClock(player);
+}
+
 export function refreshMediaSessionNextArtwork(player: APlayer) {
-  prepinNextArtwork(player);
+  prepinNeighborArtwork(player);
 }
 
 export function commitPendingMediaSessionSeek(player: APlayer) {
@@ -119,8 +151,9 @@ let changedCategory: AudioSession | undefined;
 // Chromium downloads the artwork again each time the page turns audible after a silence,
 // such as every rebuffer on a slow link, and that download competes with the audio stream.
 // A blob: copy of the cover is fetched once per cover URL and reused synchronously across
-// same-album tracks (and pre-pinned for the upcoming track) so MediaMetadata updates once
-// atomically without dropping artwork or causing the system media card to flash.
+// same-album tracks. Both neighbours (next and previous) are pre-pinned, and the outgoing
+// cover is recycled, so skipping either way updates MediaMetadata once atomically without
+// dropping artwork or causing the system media card to flash.
 type PinnedArtwork = {
   src: string;
   controller: AbortController;
@@ -130,6 +163,11 @@ type PinnedArtwork = {
 };
 let pinned: PinnedArtwork | undefined;
 let prepinned: PinnedArtwork | undefined;
+let prevpinned: PinnedArtwork | undefined;
+
+function isLiveArtwork(entry: PinnedArtwork) {
+  return pinned === entry || prepinned === entry || prevpinned === entry;
+}
 
 function releaseArtworkEntry(entry?: PinnedArtwork) {
   if (!entry) return;
@@ -142,6 +180,8 @@ function releaseArtwork() {
   pinned = undefined;
   releaseArtworkEntry(prepinned);
   prepinned = undefined;
+  releaseArtworkEntry(prevpinned);
+  prevpinned = undefined;
 }
 
 function resolveArtworkUrl(cover?: string): string | undefined {
@@ -171,32 +211,60 @@ function startArtworkFetch(src: string, target?: PinnedArtwork['target']): Pinne
       return response.blob();
     })
     .then((blob) => {
-      if (entry.controller.signal.aborted || (pinned !== entry && prepinned !== entry)) return;
+      if (entry.controller.signal.aborted || !isLiveArtwork(entry)) return;
       entry.url = URL.createObjectURL(blob);
       publish(
         blob.type.startsWith('image/') ? { src: entry.url, type: blob.type } : { src: entry.url },
       );
     })
     .catch(() => {
-      if (entry.controller.signal.aborted || (pinned !== entry && prepinned !== entry)) return;
+      if (entry.controller.signal.aborted || !isLiveArtwork(entry)) return;
       publish({ src });
     });
   return entry;
 }
 
-function prepinNextArtwork(player: APlayer) {
-  if (owner !== player || player.destroyed || typeof URL.createObjectURL !== 'function') return;
-  const nextSrc = resolveArtworkUrl(player.nextTrack?.cover);
-  if (!nextSrc || !/^https?:/i.test(nextSrc) || nextSrc === pinned?.src) {
-    if (prepinned && prepinned.src !== nextSrc) {
-      releaseArtworkEntry(prepinned);
-      prepinned = undefined;
-    }
+function pinnableArtwork(cover?: string): string | undefined {
+  const src = resolveArtworkUrl(cover);
+  return src && /^https?:/i.test(src) ? src : undefined;
+}
+
+/**
+ * Keep blob: copies for both neighbours of the current track. `spare` holds entries that just
+ * left the `pinned` slot (e.g. the outgoing cover) so they are recycled instead of refetched.
+ */
+function prepinNeighborArtwork(player: APlayer, spare: PinnedArtwork[] = []) {
+  if (owner !== player) {
+    for (const entry of spare) releaseArtworkEntry(entry);
     return;
   }
-  if (prepinned?.src === nextSrc) return;
-  releaseArtworkEntry(prepinned);
-  prepinned = startArtworkFetch(nextSrc);
+  const canPin = !player.destroyed && typeof URL.createObjectURL === 'function';
+  const want = (src?: string) => (src && src !== pinned?.src ? src : undefined);
+  const manualNext =
+    player.list.audios.length > 1 ? player.list.audios[player.nextIndex()] : undefined;
+  const nextSrc = canPin
+    ? (want(pinnableArtwork(player.nextTrack?.cover)) ?? want(pinnableArtwork(manualNext?.cover)))
+    : undefined;
+  const prevCandidate = canPin ? want(pinnableArtwork(player.previousTrack?.cover)) : undefined;
+  const prevSrc = prevCandidate === nextSrc ? undefined : prevCandidate;
+  const pool = [...spare, prepinned, prevpinned].filter(
+    (entry): entry is PinnedArtwork => !!entry && entry !== pinned,
+  );
+  prepinned = undefined;
+  prevpinned = undefined;
+  const take = (src?: string) => {
+    if (!src) return undefined;
+    const index = pool.findIndex((entry) => entry.src === src);
+    if (index >= 0) {
+      const [entry] = pool.splice(index, 1);
+      entry.target = undefined;
+      return entry;
+    }
+    return startArtworkFetch(src);
+  };
+  prepinned = take(nextSrc);
+  prevpinned = take(prevSrc);
+  for (const entry of pool) releaseArtworkEntry(entry);
 }
 
 function updateMetadata(session: MediaSession, track: NormalizedTrack, player?: APlayer) {
@@ -205,48 +273,46 @@ function updateMetadata(session: MediaSession, track: NormalizedTrack, player?: 
   const src = resolveArtworkUrl(track.cover);
   const pin = !!src && /^https?:/i.test(src) && typeof URL.createObjectURL === 'function';
 
+  const pool = [pinned, prepinned, prevpinned].filter((entry): entry is PinnedArtwork => !!entry);
+  pinned = undefined;
+  prepinned = undefined;
+  prevpinned = undefined;
+
   if (src && pin) {
-    if (pinned?.src === src) {
-      pinned.target = { session, track, info };
-      if (pinned.image) info.artwork = [pinned.image];
+    const index = pool.findIndex((entry) => entry.src === src);
+    const reused = index >= 0 ? pool.splice(index, 1)[0] : undefined;
+    if (reused) {
+      reused.target = { session, track, info };
+      if (reused.image) info.artwork = [reused.image];
+      pinned = reused;
       session.metadata = new MediaMetadata(info);
       publishedTrack = track;
-      if (player) prepinNextArtwork(player);
-      return;
-    }
-    if (prepinned?.src === src) {
-      const nextPinned = prepinned;
-      prepinned = undefined;
-      releaseArtworkEntry(pinned);
-      pinned = nextPinned;
-      pinned.target = { session, track, info };
-      if (pinned.image) info.artwork = [pinned.image];
+    } else {
       session.metadata = new MediaMetadata(info);
       publishedTrack = track;
-      if (player) prepinNextArtwork(player);
-      return;
+      pinned = startArtworkFetch(src, { session, track, info });
     }
-    releaseArtworkEntry(pinned);
-    pinned = undefined;
+  } else {
+    if (src) info.artwork = [{ src }];
     session.metadata = new MediaMetadata(info);
     publishedTrack = track;
-    pinned = startArtworkFetch(src, { session, track, info });
-    if (player) prepinNextArtwork(player);
-    return;
   }
 
-  releaseArtworkEntry(pinned);
-  pinned = undefined;
-  if (src) info.artwork = [{ src }];
-  session.metadata = new MediaMetadata(info);
-  publishedTrack = track;
-  if (player) prepinNextArtwork(player);
+  if (player) prepinNeighborArtwork(player, pool);
+  else for (const entry of pool) releaseArtworkEntry(entry);
 }
 
 function syncClock(player: APlayer, overridePosition?: number, ignoreCommitting = false) {
   if (owner !== player) return;
   const { mediaSession: session } = navigator;
-  const { duration, currentTime, playbackRate } = player.audio;
+  const { duration: audioDuration, currentTime, playbackRate } = player.audio;
+  const trackDuration = player.currentTrack?.duration;
+  const duration =
+    Number.isFinite(audioDuration) && audioDuration > 0
+      ? audioDuration
+      : Number.isFinite(trackDuration) && (trackDuration ?? 0) > 0
+        ? (trackDuration as number)
+        : 0;
   const activeSeek =
     pendingFastSeek &&
     pendingFastSeek.player === player &&
@@ -258,23 +324,100 @@ function syncClock(player: APlayer, overridePosition?: number, ignoreCommitting 
           committingFastSeek.track === player.currentTrack
         ? committingFastSeek
         : undefined;
-  const position = overridePosition ?? (activeSeek ? activeSeek.time : currentTime);
+  const isSwitching = switching.has(player);
+  const position =
+    overridePosition ?? (activeSeek ? activeSeek.time : isSwitching ? 0 : currentTime);
   const rateZero = playbackRate === 0;
+  const isPlaying = (playing.has(player) || isSwitching) && !rateZero;
   // Keep playbackState steady across transient seeks; real stalls emit `waiting` which clears `playing`.
-  session.playbackState = playing.has(player) && !rateZero ? 'playing' : 'paused';
+  if (session.playbackState !== (isPlaying ? 'playing' : 'paused')) {
+    session.playbackState = isPlaying ? 'playing' : 'paused';
+  }
   if (
     Number.isFinite(duration) &&
     duration > 0 &&
     Number.isFinite(position) &&
     Number.isFinite(playbackRate)
   ) {
-    session.setPositionState?.({
-      duration,
-      position: Math.max(0, Math.min(position, duration)),
-      playbackRate: rateZero ? 1 : playbackRate,
-    });
+    const clampedPosition = Math.max(0, Math.min(position, duration));
+    const effectiveRate = rateZero ? 1 : playbackRate;
+    const prev = lastPositionState;
+    const unchanged =
+      !positionCleared &&
+      prev?.player === player &&
+      prev.track === player.currentTrack &&
+      prev.duration === duration &&
+      prev.playbackRate === effectiveRate &&
+      prev.playing === isPlaying &&
+      prev.switching === isSwitching &&
+      Math.abs(
+        prev.position +
+          (prev.playing ? ((performance.now() - prev.at) / 1000) * prev.playbackRate : 0) -
+          clampedPosition,
+      ) < 0.005;
+    if (!unchanged) {
+      session.setPositionState?.({
+        duration,
+        position: clampedPosition,
+        playbackRate: effectiveRate,
+      });
+      positionCleared = false;
+      lastPositionState = {
+        player,
+        track: player.currentTrack,
+        duration,
+        position: clampedPosition,
+        playbackRate: effectiveRate,
+        playing: isPlaying,
+        switching: isSwitching,
+        at: performance.now(),
+      };
+    }
   } else {
-    session.setPositionState?.();
+    // While a skipped-to track is still loading or paused without metadata, its duration is
+    // unknown: clear once (or pin 0/0 when backed by a silent carrier so Chromium never falls
+    // back to showing the carrier's own 8 s duration).
+    if (!positionCleared) {
+      const hasCarrier = player.audio === player.albumAudio && player.albumAudio.hasSilentCarrier;
+      if (hasCarrier) {
+        try {
+          // Infinity marks an indeterminate duration in Chromium (hiding the scrubber)
+          // instead of 0/0 (rendered at 100% end) or clearing to the carrier's 8 s duration.
+          session.setPositionState?.({ duration: Infinity, position: 0, playbackRate: 1 });
+        } catch {
+          session.setPositionState?.();
+        }
+      } else {
+        session.setPositionState?.();
+      }
+      positionCleared = true;
+    }
+    if (lastPositionState?.player === player) lastPositionState = undefined;
+  }
+}
+
+function reconcileClockDrift(player: APlayer) {
+  if (
+    owner !== player ||
+    player.destroyed ||
+    !playing.has(player) ||
+    player.audio.paused ||
+    isGaplessHandoff(player) ||
+    pendingFastSeek?.player === player ||
+    committingFastSeek?.player === player
+  ) {
+    return;
+  }
+  const prev = lastPositionState;
+  if (!prev || prev.player !== player || prev.track !== player.currentTrack || !prev.playing) {
+    return;
+  }
+  const { currentTime, duration } = player.audio;
+  if (!Number.isFinite(currentTime) || !Number.isFinite(duration) || duration <= 0) return;
+  const elapsed = Math.max(0, (performance.now() - prev.at) / 1000);
+  const expected = Math.min(duration, prev.position + elapsed * prev.playbackRate);
+  if (Math.abs(currentTime - expected) >= POSITION_DRIFT_THRESHOLD) {
+    syncClock(player);
   }
 }
 
@@ -404,6 +547,7 @@ function activate(player: APlayer) {
 function relinquish(player: APlayer, clear: boolean) {
   playing.delete(player);
   deferredPlaying.delete(player);
+  switching.delete(player);
   if (owner !== player) return;
   if (clear) {
     clearPendingFastSeek();
@@ -426,11 +570,13 @@ function relinquish(player: APlayer, clear: boolean) {
 
   owner = undefined;
   publishedTrack = null;
+  lastPositionState = undefined;
   releaseArtwork();
   const session = navigator.mediaSession;
   bindActions(session, false);
   session.playbackState = 'none';
   session.setPositionState?.();
+  positionCleared = true;
   session.metadata = null;
   if (changedCategory?.type === 'playback') changedCategory.type = 'auto';
   changedCategory = undefined;
@@ -453,19 +599,37 @@ export function connectMediaSession(player: APlayer) {
     playing.delete(player);
     playing.add(player);
     deferredPlaying.delete(player);
+    switching.delete(player);
     activate(player);
   });
   player.on('pause', () => {
     // When native audio ends naturally, browsers emit `pause` with `audio.ended === true`
     // right before `ended`; drop any pending fastSeek preview instead of committing it.
-    if (player.audio.ended && pendingFastSeek?.player === player) clearPendingFastSeek();
+    if (player.audio.ended) {
+      if (pendingFastSeek?.player === player) clearPendingFastSeek();
+      if (owner === player && player.nextTrack && (playing.has(player) || switching.has(player))) {
+        switching.add(player);
+        syncClock(player);
+        return;
+      }
+    }
     relinquish(player, false);
   });
-  player.on('destroy', () => relinquish(player, true));
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      reconcileClockDrift(player);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  player.on('timeupdate', () => reconcileClockDrift(player));
+  player.on('destroy', () => {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    relinquish(player, true);
+  });
   player.on('listclear', () => {
     clearSeekHistory(player);
     if (pendingFastSeek?.player === player) clearPendingFastSeek();
-    if (owner === player) prepinNextArtwork(player);
+    if (owner === player) prepinNeighborArtwork(player);
   });
   player.on('trackchange', ({ track }) => {
     clearSeekHistory(player);
@@ -488,11 +652,31 @@ export function connectMediaSession(player: APlayer) {
         if (event === 'waiting' || event === 'error') {
           playing.delete(player);
           deferredPlaying.delete(player);
+          switching.delete(player);
         }
         return;
       }
+      // Cold auto-advance (`ended` with a known successor) or manual skip (`emptied` / initial
+      // `waiting`) while the user still intends playback: keep `playing` on the system card
+      // instead of flashing paused -> playing until the new track actually sounds.
+      if (
+        owner === player &&
+        !player.paused &&
+        (event === 'emptied' ||
+          (event === 'ended' && Boolean(player.nextTrack)) ||
+          (event === 'waiting' && switching.has(player))) &&
+        (playing.has(player) || switching.has(player))
+      ) {
+        switching.add(player);
+        syncClock(player);
+        return;
+      }
+      // The player's own `ended` listener may already have switched to the successor
+      // synchronously; that cold switch owns the card now.
+      if (event === 'ended' && switching.has(player) && !player.paused) return;
       playing.delete(player);
       deferredPlaying.delete(player);
+      switching.delete(player);
       syncClock(player);
     });
   }

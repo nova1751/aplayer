@@ -3,6 +3,7 @@ import {
   cancelPendingMediaSessionSeek,
   commitPendingMediaSessionSeek,
   connectMediaSession,
+  endMediaSessionSwitch,
   syncMediaSessionClock,
 } from './media-session';
 import { AlbumAudio } from './album-audio';
@@ -267,7 +268,7 @@ class APlayer {
         this.notice('An audio error has occurred, player will skip forward in 2 seconds.');
         this.skipTimer = window.setTimeout(() => {
           this.skipTimer = undefined;
-          this.skipForward();
+          this.list.switch(this.nextIndex());
         }, 2000);
       } else {
         failures = 0;
@@ -540,6 +541,12 @@ class APlayer {
     return successor === null ? null : (this.list.audios[successor] ?? null);
   }
 
+  /** The track `skipBack()` would select, used to pre-pin its system media artwork. */
+  get previousTrack(): API.NormalizedTrack | null {
+    if (this.list.audios.length < 2) return null;
+    return this.list.audios[this.prevIndex()] ?? null;
+  }
+
   get duration() {
     return Number.isNaN(this.audio.duration) ? 0 : this.audio.duration;
   }
@@ -600,6 +607,7 @@ class APlayer {
     }
 
     this.container.classList.remove('aplayer-loading');
+    endMediaSessionSwitch(this);
   }
 
   pause() {
@@ -769,10 +777,14 @@ class APlayer {
   }
 
   skipBack() {
+    if (!this.list.audios.length) return;
+    if (this.options.playOnSkip && this.paused) this.resumeOnSwitch = true;
     this.list.switch(this.prevIndex());
   }
 
   skipForward() {
+    if (!this.list.audios.length) return;
+    if (this.options.playOnSkip && this.paused) this.resumeOnSwitch = true;
     this.list.switch(this.nextIndex());
   }
 

@@ -473,6 +473,328 @@ test('different-cover gapless transition pre-pins next artwork without blank fra
   expect(check.twoWrites.length).toBe(1);
   expect(check.twoWrites[0]!.artworkSrc.startsWith('blob:')).toBe(true);
   expect(check.twoWrites[0]!.artworkSrc).not.toBe(firstSrc);
-  expect(check.oldStatus).toBe('revoked');
+  // The outgoing cover stays pinned as the previous neighbour so skipping back is instant;
+  // destroy releases every pinned copy.
+  expect(check.oldStatus).toBe('readable');
   expect(check.secondAfterDestroy).toBe('revoked');
+  expect(
+    await page.evaluate(
+      (src) =>
+        fetch(src).then(
+          () => 'readable',
+          () => 'revoked',
+        ),
+      firstSrc,
+    ),
+  ).toBe('revoked');
+});
+
+test('skipping back keeps the system card playing and republishes the previous cover once', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const handlers: Probe['handlers'] = new Map();
+    const positions: Probe['positions'] = [];
+    const log: Array<[string, string]> = [];
+    let currentMeta: MediaMetadata | null = null;
+    let state: MediaSessionPlaybackState = 'none';
+    window.sessionProbe = { handlers, positions };
+    (window as unknown as { msLog: typeof log }).msLog = log;
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        get metadata() {
+          return currentMeta;
+        },
+        set metadata(v: MediaMetadata | null) {
+          currentMeta = v;
+          log.push(['meta', v ? `${v.title}|${v.artwork[0]?.src ?? ''}` : '']);
+        },
+        get playbackState() {
+          return state;
+        },
+        set playbackState(v: MediaSessionPlaybackState) {
+          state = v;
+          log.push(['state', v]);
+        },
+        setPositionState: (s?: MediaPositionState) => {
+          positions.push(s);
+          log.push(['pos', !s ? 'cleared' : Number.isFinite(s.duration) ? 'set' : 'indeterminate']);
+        },
+        setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+          if (handler) handlers.set(action, handler);
+          else handlers.delete(action);
+        },
+      },
+    });
+    window.player = new window.APlayer({
+      gapless: true,
+      loop: 'all',
+      preload: 'none',
+      audio: ['One', 'Two', 'Three'].map((name, i) => ({
+        name,
+        artist: 'A',
+        album: 'Alb',
+        cover: `/art.jpg?prev=${i}`,
+        url: `/native-fallback.wav?prev=${i}`,
+      })),
+      container: document.querySelector<HTMLElement>('#player')!,
+    });
+  });
+
+  await page.locator('.aplayer-pic').click();
+  const oneSrc = await page.evaluate(async () => {
+    for (;;) {
+      const m = navigator.mediaSession.metadata;
+      if (m?.title === 'One' && m.artwork[0]?.src.startsWith('blob:')) return m.artwork[0].src;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  });
+
+  const result = await page.evaluate(async () => {
+    const log = (window as unknown as { msLog: Array<[string, string]> }).msLog;
+    window.sessionProbe.handlers.get('nexttrack')!({ action: 'nexttrack' });
+    for (;;) {
+      const m = navigator.mediaSession.metadata;
+      if (m?.title === 'Two' && navigator.mediaSession.playbackState === 'playing') break;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    log.length = 0;
+    window.sessionProbe.handlers.get('previoustrack')!({ action: 'previoustrack' });
+    for (;;) {
+      const m = navigator.mediaSession.metadata;
+      if (
+        m?.title === 'One' &&
+        navigator.mediaSession.playbackState === 'playing' &&
+        !window.player.audio.paused &&
+        window.player.audio.currentTime > 0
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return log.slice();
+  });
+
+  const states = result.filter(([k]) => k === 'state').map(([, v]) => v);
+  const oneWrites = result.filter(([k, v]) => k === 'meta' && v.startsWith('One|'));
+  const indeterminate = result.filter(([k, v]) => k === 'pos' && v !== 'set');
+  expect(states).not.toContain('paused');
+  expect(oneWrites).toEqual([['meta', `One|${oneSrc}`]]);
+  // Returning to an already-loaded track knows its duration immediately: never flash LIVE/cleared.
+  expect(indeterminate).toEqual([]);
+});
+
+test('non-Safari gapless mode holds a silent 8s carrier across pause and multi-skip without leaking carrier duration', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const handlers: Probe['handlers'] = new Map();
+    const positions: Probe['positions'] = [];
+    const createdCarriers: HTMLAudioElement[] = [];
+    window.sessionProbe = { handlers, positions };
+    Object.assign(window, { createdCarriers });
+    // Force the non-Safari Chromium path even on WebKit.
+    Object.defineProperty(navigator, 'audioSession', { configurable: true, value: undefined });
+    const OrigAudio = window.Audio;
+    const PatchedAudio = function (this: unknown, src?: string) {
+      const el = new OrigAudio(src);
+      if (src?.startsWith('blob:')) createdCarriers.push(el);
+      return el;
+    } as unknown as typeof Audio;
+    PatchedAudio.prototype = OrigAudio.prototype;
+    window.Audio = PatchedAudio;
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        metadata: null,
+        playbackState: 'none',
+        setPositionState: (state?: MediaPositionState) => positions.push(state),
+        setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+          if (handler) handlers.set(action, handler);
+          else handlers.delete(action);
+        },
+      },
+    });
+    window.player = new window.APlayer({
+      gapless: true,
+      loop: 'all',
+      preload: 'none',
+      audio: ['One', 'Two', 'Three'].map((name, i) => ({
+        name,
+        artist: 'A',
+        album: 'Alb',
+        cover: `/art.jpg?c=${i}`,
+        url: `/native-fallback.wav?c=${i}`,
+      })),
+      container: document.querySelector<HTMLElement>('#player')!,
+    });
+  });
+
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+
+  const pausedReport = await page.evaluate(async () => {
+    const carriers = (window as unknown as { createdCarriers: HTMLAudioElement[] }).createdCarriers;
+    const carrier = carriers[0];
+    if (carrier && !(carrier.duration >= 5)) {
+      await new Promise<void>((resolve) => {
+        carrier.addEventListener('loadedmetadata', () => resolve(), { once: true });
+        setTimeout(resolve, 1000);
+      });
+    }
+    const carrierSrc = carrier?.src ?? '';
+    const whilePlaying = {
+      count: carriers.length,
+      loop: carrier?.loop,
+      muted: carrier?.muted,
+      volume: carrier?.volume,
+      duration: carrier?.duration,
+      paused: carrier?.paused,
+    };
+
+    // Pause, then skip forward twice while paused, then resume via MediaSession.
+    window.sessionProbe.handlers.get('pause')!({ action: 'pause' });
+    const pausedAfterPause = carrier?.paused;
+    window.sessionProbe.handlers.get('nexttrack')!({ action: 'nexttrack' });
+    const afterSkip1 = {
+      title: navigator.mediaSession.metadata?.title,
+      state: navigator.mediaSession.playbackState,
+      pos: window.sessionProbe.positions.at(-1),
+      carrierPaused: carrier?.paused,
+      carrierSrcPresent: carrier?.src === carrierSrc,
+    };
+    window.sessionProbe.handlers.get('nexttrack')!({ action: 'nexttrack' });
+    const afterSkip2 = {
+      title: navigator.mediaSession.metadata?.title,
+      state: navigator.mediaSession.playbackState,
+      pos: window.sessionProbe.positions.at(-1),
+      carrierPaused: carrier?.paused,
+      carrierSrcPresent: carrier?.src === carrierSrc,
+    };
+
+    window.sessionProbe.handlers.get('play')!({ action: 'play' });
+    for (let i = 0; i < 100; i++) {
+      if (navigator.mediaSession.playbackState === 'playing') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const resumedState = navigator.mediaSession.playbackState;
+    const resumedTitle = navigator.mediaSession.metadata?.title;
+
+    window.player.destroy();
+    const revokedAfterDestroy = await fetch(carrierSrc).then(
+      () => 'readable',
+      () => 'revoked',
+    );
+    return {
+      whilePlaying,
+      pausedAfterPause,
+      afterSkip1,
+      afterSkip2,
+      resumedState,
+      resumedTitle,
+      revokedAfterDestroy,
+    };
+  });
+
+  expect(pausedReport.whilePlaying.count).toBe(1);
+  expect(pausedReport.whilePlaying.loop).toBe(true);
+  expect(pausedReport.whilePlaying.muted).toBe(false);
+  expect(pausedReport.whilePlaying.volume).toBe(1);
+  expect(pausedReport.whilePlaying.duration).toBeGreaterThanOrEqual(5);
+  expect(pausedReport.pausedAfterPause).toBe(true);
+  expect(pausedReport.afterSkip1.title).toBe('Two');
+  expect(pausedReport.afterSkip1.state).toBe('paused');
+  expect(pausedReport.afterSkip1.pos?.duration).toBe(2);
+  expect(pausedReport.afterSkip1.carrierPaused).toBe(true);
+  expect(pausedReport.afterSkip1.carrierSrcPresent).toBe(true);
+  expect(pausedReport.afterSkip2.title).toBe('Three');
+  expect(pausedReport.afterSkip2.state).toBe('paused');
+  expect(pausedReport.afterSkip2.pos?.duration).toBe(Number.POSITIVE_INFINITY);
+  expect(pausedReport.afterSkip2.carrierPaused).toBe(true);
+  expect(pausedReport.afterSkip2.carrierSrcPresent).toBe(true);
+  expect(pausedReport.resumedState).toBe('playing');
+  expect(pausedReport.resumedTitle).toBe('Three');
+  expect(pausedReport.revokedAfterDestroy).toBe('revoked');
+});
+
+test('playOnSkip starts playback automatically when skipping tracks while paused', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const handlers: Probe['handlers'] = new Map();
+    const positions: Probe['positions'] = [];
+    window.sessionProbe = { handlers, positions };
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        metadata: null,
+        playbackState: 'none',
+        setPositionState: (state?: MediaPositionState) => positions.push(state),
+        setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+          if (handler) handlers.set(action, handler);
+          else handlers.delete(action);
+        },
+      },
+    });
+    window.player = new window.APlayer({
+      gapless: true,
+      playOnSkip: true,
+      loop: 'all',
+      preload: 'none',
+      audio: ['One', 'Two', 'Three'].map((name, i) => ({
+        name,
+        artist: 'A',
+        album: 'Alb',
+        cover: `/art.jpg?pos=${i}`,
+        url: `/native-fallback.wav?pos=${i}`,
+      })),
+      container: document.querySelector<HTMLElement>('#player')!,
+    });
+  });
+
+  await page.locator('.aplayer-pic').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.playbackState))
+    .toBe('playing');
+
+  // Pause, then trigger MediaSession nexttrack -> should switch to Two AND start playing.
+  await page.evaluate(() => window.sessionProbe.handlers.get('pause')!({ action: 'pause' }));
+  await expect.poll(() => page.evaluate(() => window.player.paused)).toBe(true);
+  await page.evaluate(() =>
+    window.sessionProbe.handlers.get('nexttrack')!({ action: 'nexttrack' }),
+  );
+  await expect
+    .poll(() =>
+      page.evaluate(() => ({
+        title: navigator.mediaSession.metadata?.title,
+        pb: navigator.mediaSession.playbackState,
+        paused: window.player.paused,
+      })),
+    )
+    .toEqual({ title: 'Two', pb: 'playing', paused: false });
+
+  // Pause again, then trigger previoustrack -> should switch back to One AND start playing.
+  await page.evaluate(() => window.sessionProbe.handlers.get('pause')!({ action: 'pause' }));
+  await expect.poll(() => page.evaluate(() => window.player.paused)).toBe(true);
+  await page.evaluate(() =>
+    window.sessionProbe.handlers.get('previoustrack')!({ action: 'previoustrack' }),
+  );
+  await expect
+    .poll(() =>
+      page.evaluate(() => ({
+        title: navigator.mediaSession.metadata?.title,
+        pb: navigator.mediaSession.playbackState,
+        paused: window.player.paused,
+      })),
+    )
+    .toEqual({ title: 'One', pb: 'playing', paused: false });
 });
