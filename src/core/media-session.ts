@@ -10,6 +10,14 @@ const deferredPlaying = new Set<APlayer>();
 
 /** Delay before committing a trailing `fastSeek` scrub when a platform omits the final release event. */
 const FAST_SEEK_COMMIT_MS = 180;
+/** Window for merging duplicate identical `seekto` actions emitted back-to-back by macOS Control Center. */
+const DUPLICATE_SEEK_WINDOW_MS = 80;
+/** Tolerance in seconds for treating two seek targets as identical. */
+const SEEK_TOLERANCE = 0.02;
+/** Window for deduplicating a release `fastSeek: false` that matches a recent `fastSeek` timer commit. */
+const TIMER_COMMIT_DEDUP_MS = 2500;
+/** Max playback drift in seconds from a timer-committed target for a trailing release to be deduplicated. */
+const TIMER_COMMIT_POSITION_TOLERANCE = 0.35;
 let pendingFastSeek:
   | { player: APlayer; track: NormalizedTrack | null; time: number; timer: number }
   | undefined;
@@ -17,8 +25,20 @@ let pendingFastSeek:
 let committingFastSeek:
   | { player: APlayer; track: NormalizedTrack | null; time: number }
   | undefined;
+let lastSeek:
+  | { player: APlayer; track: NormalizedTrack | null; time: number; fastSeek: boolean; at: number }
+  | undefined;
+let lastTimerCommit:
+  | { player: APlayer; track: NormalizedTrack | null; time: number; at: number }
+  | undefined;
+
+function clearSeekHistory(player: APlayer) {
+  if (lastSeek?.player === player) lastSeek = undefined;
+  if (lastTimerCommit?.player === player) lastTimerCommit = undefined;
+}
 
 export function cancelPendingMediaSessionSeek(player: APlayer, resync = false): boolean {
+  if (committingFastSeek?.player !== player) clearSeekHistory(player);
   if (pendingFastSeek?.player === player) {
     clearPendingFastSeek();
     if (resync && !isGaplessHandoff(player)) syncClock(player);
@@ -29,6 +49,10 @@ export function cancelPendingMediaSessionSeek(player: APlayer, resync = false): 
 
 export function syncMediaSessionClock(player: APlayer) {
   if (!isGaplessHandoff(player)) syncClock(player);
+}
+
+export function refreshMediaSessionNextArtwork(player: APlayer) {
+  prepinNextArtwork(player);
 }
 
 export function commitPendingMediaSessionSeek(player: APlayer) {
@@ -48,8 +72,13 @@ function clearPendingFastSeek() {
   pendingFastSeek = undefined;
 }
 
-function commitSeekTarget(player: APlayer, track: NormalizedTrack | null, time: number) {
-  if (player.destroyed || player.currentTrack !== track) return;
+function commitSeekTarget(
+  player: APlayer,
+  track: NormalizedTrack | null,
+  time: number,
+  fromTimer = false,
+): boolean {
+  if (player.destroyed || player.currentTrack !== track) return false;
   let settled = false;
   const offSeeked = player.on('seeked', () => {
     settled = true;
@@ -61,11 +90,20 @@ function commitSeekTarget(player: APlayer, track: NormalizedTrack | null, time: 
     offSeeked();
     if (committingFastSeek?.player === player) committingFastSeek = undefined;
   }
+  const accepted = (settled || player.audio.seeking) && !player.destroyed && player.currentTrack === track;
+  if (fromTimer && accepted) {
+    const landed = player.audio.currentTime;
+    const redirected = settled && Number.isFinite(landed) && Math.abs(landed - time) >= SEEK_TOLERANCE;
+    if (!redirected) {
+      lastTimerCommit = { player, track, time, at: performance.now() };
+    }
+  }
   // If the seek was rejected synchronously (no `seeked` and not asynchronously `seeking`),
   // resync OS clock to the actual playback position instead of leaving the preview stuck.
   if (!settled && !player.audio.seeking && !player.destroyed && player.currentTrack === track) {
     syncClock(player);
   }
+  return accepted;
 }
 
 function isGaplessHandoff(player: APlayer) {
@@ -78,28 +116,51 @@ let changedCategory: AudioSession | undefined;
 
 // Chromium downloads the artwork again each time the page turns audible after a silence,
 // such as every rebuffer on a slow link, and that download competes with the audio stream.
-// A blob: copy of the cover is fetched once per track and published instead of the URL;
-// the URL itself is only published when no copy can be made (e.g. the host lacks CORS).
-let pinned: { controller: AbortController; url?: string } | undefined;
+// A blob: copy of the cover is fetched once per cover URL and reused synchronously across
+// same-album tracks (and pre-pinned for the upcoming track) so MediaMetadata updates once
+// atomically without dropping artwork or causing the system media card to flash.
+type PinnedArtwork = {
+  src: string;
+  controller: AbortController;
+  url?: string;
+  image?: MediaImage;
+  target?: { session: MediaSession; track: NormalizedTrack; info: MediaMetadataInit };
+};
+let pinned: PinnedArtwork | undefined;
+let prepinned: PinnedArtwork | undefined;
 
-function releaseArtwork() {
-  if (!pinned) return;
-  pinned.controller.abort();
-  if (pinned.url) URL.revokeObjectURL(pinned.url);
-  pinned = undefined;
+function releaseArtworkEntry(entry?: PinnedArtwork) {
+  if (!entry) return;
+  entry.controller.abort();
+  if (entry.url) URL.revokeObjectURL(entry.url);
 }
 
-function pinArtwork(
-  session: MediaSession,
-  track: NormalizedTrack,
-  info: MediaMetadataInit,
-  src: string,
-) {
-  const entry: NonNullable<typeof pinned> = { controller: new AbortController() };
-  pinned = entry;
+function releaseArtwork() {
+  releaseArtworkEntry(pinned);
+  pinned = undefined;
+  releaseArtworkEntry(prepinned);
+  prepinned = undefined;
+}
+
+function resolveArtworkUrl(cover?: string): string | undefined {
+  if (!cover) return undefined;
+  try {
+    return new URL(cover, document.baseURI).href;
+  } catch {
+    // A malformed artwork URL should not hide the track title.
+    return undefined;
+  }
+}
+
+function startArtworkFetch(src: string, target?: PinnedArtwork['target']): PinnedArtwork {
+  const entry: PinnedArtwork = { src, controller: new AbortController(), target };
   const publish = (image: MediaImage) => {
-    if (pinned === entry && publishedTrack === track) {
-      session.metadata = new MediaMetadata({ ...info, artwork: [image] });
+    entry.image = image;
+    if (pinned === entry && entry.target && publishedTrack === entry.target.track) {
+      entry.target.session.metadata = new MediaMetadata({
+        ...entry.target.info,
+        artwork: [image],
+      });
     }
   };
   fetch(src, { signal: entry.controller.signal, priority: 'low' })
@@ -108,36 +169,82 @@ function pinArtwork(
       return response.blob();
     })
     .then((blob) => {
-      if (pinned !== entry) return;
+      if (entry.controller.signal.aborted || (pinned !== entry && prepinned !== entry)) return;
       entry.url = URL.createObjectURL(blob);
       publish(
         blob.type.startsWith('image/') ? { src: entry.url, type: blob.type } : { src: entry.url },
       );
     })
-    .catch(() => publish({ src }));
+    .catch(() => {
+      if (entry.controller.signal.aborted || (pinned !== entry && prepinned !== entry)) return;
+      publish({ src });
+    });
+  return entry;
 }
 
-function updateMetadata(session: MediaSession, track: NormalizedTrack) {
-  if (publishedTrack === track || typeof MediaMetadata === 'undefined') return;
-  releaseArtwork();
-  const info: MediaMetadataInit = { title: track.name, artist: track.artist, album: track.album };
-  let src: string | undefined;
-  try {
-    if (track.cover) src = new URL(track.cover, document.baseURI).href;
-  } catch {
-    // A malformed artwork URL should not hide the track title.
+function prepinNextArtwork(player: APlayer) {
+  if (owner !== player || player.destroyed || typeof URL.createObjectURL !== 'function') return;
+  const nextSrc = resolveArtworkUrl(player.nextTrack?.cover);
+  if (!nextSrc || !/^https?:/i.test(nextSrc) || nextSrc === pinned?.src) {
+    if (prepinned && prepinned.src !== nextSrc) {
+      releaseArtworkEntry(prepinned);
+      prepinned = undefined;
+    }
+    return;
   }
+  if (prepinned?.src === nextSrc) return;
+  releaseArtworkEntry(prepinned);
+  prepinned = startArtworkFetch(nextSrc);
+}
+
+function updateMetadata(session: MediaSession, track: NormalizedTrack, player?: APlayer) {
+  if (publishedTrack === track || typeof MediaMetadata === 'undefined') return;
+  const info: MediaMetadataInit = { title: track.name, artist: track.artist, album: track.album };
+  const src = resolveArtworkUrl(track.cover);
   const pin = !!src && /^https?:/i.test(src) && typeof URL.createObjectURL === 'function';
-  if (src && !pin) info.artwork = [{ src }];
+
+  if (src && pin) {
+    if (pinned?.src === src) {
+      pinned.target = { session, track, info };
+      if (pinned.image) info.artwork = [pinned.image];
+      session.metadata = new MediaMetadata(info);
+      publishedTrack = track;
+      if (player) prepinNextArtwork(player);
+      return;
+    }
+    if (prepinned?.src === src) {
+      const nextPinned = prepinned;
+      prepinned = undefined;
+      releaseArtworkEntry(pinned);
+      pinned = nextPinned;
+      pinned.target = { session, track, info };
+      if (pinned.image) info.artwork = [pinned.image];
+      session.metadata = new MediaMetadata(info);
+      publishedTrack = track;
+      if (player) prepinNextArtwork(player);
+      return;
+    }
+    releaseArtworkEntry(pinned);
+    pinned = undefined;
+    session.metadata = new MediaMetadata(info);
+    publishedTrack = track;
+    pinned = startArtworkFetch(src, { session, track, info });
+    if (player) prepinNextArtwork(player);
+    return;
+  }
+
+  releaseArtworkEntry(pinned);
+  pinned = undefined;
+  if (src) info.artwork = [{ src }];
   session.metadata = new MediaMetadata(info);
   publishedTrack = track;
-  if (src && pin) pinArtwork(session, track, info, src);
+  if (player) prepinNextArtwork(player);
 }
 
 function syncClock(player: APlayer, overridePosition?: number, ignoreCommitting = false) {
   if (owner !== player) return;
   const { mediaSession: session } = navigator;
-  const { duration, currentTime, playbackRate, seeking } = player.audio;
+  const { duration, currentTime, playbackRate } = player.audio;
   const activeSeek =
     pendingFastSeek &&
     pendingFastSeek.player === player &&
@@ -151,7 +258,8 @@ function syncClock(player: APlayer, overridePosition?: number, ignoreCommitting 
         : undefined;
   const position = overridePosition ?? (activeSeek ? activeSeek.time : currentTime);
   const rateZero = playbackRate === 0;
-  session.playbackState = playing.has(player) && !seeking && !rateZero ? 'playing' : 'paused';
+  // Keep playbackState steady across transient seeks; real stalls emit `waiting` which clears `playing`.
+  session.playbackState = playing.has(player) && !rateZero ? 'playing' : 'paused';
   if (
     Number.isFinite(duration) &&
     duration > 0 &&
@@ -184,22 +292,58 @@ function seek(player: APlayer, seconds: number | undefined, fastSeek = false) {
   }
   const clamped = Math.max(0, Math.min(seconds, player.duration));
   const track = player.currentTrack;
+  const now = performance.now();
+  if (
+    lastSeek &&
+    lastSeek.player === player &&
+    lastSeek.track === track &&
+    lastSeek.fastSeek === fastSeek &&
+    now - lastSeek.at < DUPLICATE_SEEK_WINDOW_MS &&
+    Math.abs(clamped - lastSeek.time) < SEEK_TOLERANCE
+  ) {
+    return;
+  }
+  const hadPendingFastSeek =
+    pendingFastSeek?.player === player && pendingFastSeek.track === track;
   clearPendingFastSeek();
   if (fastSeek) {
+    lastSeek = { player, track, time: clamped, fastSeek: true, at: now };
+    lastTimerCommit = undefined;
     // OS scrubbers emit high-frequency `fastSeek: true` events while dragging;
     // keep the system thumb responsive without storming decoder/network seeks.
     const timer = window.setTimeout(() => {
       const entry = pendingFastSeek;
       pendingFastSeek = undefined;
       if (entry && owner === entry.player) {
-        commitSeekTarget(entry.player, entry.track, entry.time);
+        commitSeekTarget(entry.player, entry.track, entry.time, true);
       }
     }, FAST_SEEK_COMMIT_MS);
     pendingFastSeek = { player, track, time: clamped, timer };
     syncClock(player, clamped);
     return;
   }
-  commitSeekTarget(player, track, clamped);
+  const nearTimerTarget =
+    lastTimerCommit !== undefined &&
+    Number.isFinite(player.audio.currentTime) &&
+    Math.abs(player.audio.currentTime - lastTimerCommit.time) < TIMER_COMMIT_POSITION_TOLERANCE;
+  if (
+    !hadPendingFastSeek &&
+    lastTimerCommit &&
+    lastTimerCommit.player === player &&
+    lastTimerCommit.track === track &&
+    now - lastTimerCommit.at < TIMER_COMMIT_DEDUP_MS &&
+    Math.abs(clamped - lastTimerCommit.time) < SEEK_TOLERANCE &&
+    nearTimerTarget
+  ) {
+    lastTimerCommit = undefined;
+    return;
+  }
+  lastTimerCommit = undefined;
+  if (commitSeekTarget(player, track, clamped)) {
+    lastSeek = { player, track, time: clamped, fastSeek: false, at: performance.now() };
+  } else {
+    if (lastSeek?.player === player) lastSeek = undefined;
+  }
 }
 
 const actions = {
@@ -252,7 +396,7 @@ function activate(player: APlayer) {
     }
   }
   owner = player;
-  updateMetadata(navigator.mediaSession, track);
+  updateMetadata(navigator.mediaSession, track, player);
   syncClock(player);
 }
 
@@ -262,6 +406,7 @@ function relinquish(player: APlayer, clear: boolean) {
   if (owner !== player) return;
   if (clear) {
     clearPendingFastSeek();
+    clearSeekHistory(player);
   } else if (isGaplessHandoff(player)) {
     // Pausing mid-handoff (e.g. inside `emptied`) must not publish the previous track's title
     // paired with the incoming track's duration; `trackchange` publishes the new track once.
@@ -317,16 +462,19 @@ export function connectMediaSession(player: APlayer) {
   });
   player.on('destroy', () => relinquish(player, true));
   player.on('listclear', () => {
+    clearSeekHistory(player);
     if (pendingFastSeek?.player === player) clearPendingFastSeek();
+    if (owner === player) prepinNextArtwork(player);
   });
   player.on('trackchange', ({ track }) => {
+    clearSeekHistory(player);
     if (pendingFastSeek?.player === player) clearPendingFastSeek();
     const shouldActivate = deferredPlaying.delete(player) && playing.has(player);
     if (!track) return relinquish(player, true);
     if (shouldActivate) {
       activate(player);
     } else if (owner === player) {
-      updateMetadata(navigator.mediaSession, track);
+      updateMetadata(navigator.mediaSession, track, player);
       syncClock(player);
     }
   });
@@ -359,6 +507,14 @@ export function connectMediaSession(player: APlayer) {
         return;
       }
       // `seeked` reflects the actual landed position (which may have been redirected inside `seeking`).
+      if (
+        event === 'seeked' &&
+        lastTimerCommit?.player === player &&
+        Number.isFinite(player.audio.currentTime) &&
+        Math.abs(player.audio.currentTime - lastTimerCommit.time) >= SEEK_TOLERANCE
+      ) {
+        lastTimerCommit = undefined;
+      }
       syncClock(player, undefined, event === 'seeked');
     });
   }

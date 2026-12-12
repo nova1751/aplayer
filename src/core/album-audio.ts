@@ -74,8 +74,8 @@ const UNLOCK_TIMEOUT = 1000;
 const RESUME_TIMEOUT = 3000;
 const PRELOAD_SECONDS = 30;
 const RETRY_DELAY = 500;
-/** Grace window before a cached seek exposes public `waiting` (avoids MediaSession pause flicker). */
-const CACHED_SEEK_WAIT_GRACE_MS = 180;
+/** Grace window before a playing seek exposes public `waiting` (avoids MediaSession pause flicker). */
+const SEEK_WAIT_GRACE_MS = 180;
 
 /**
  * APlayer's streaming gapless media clock for albums.
@@ -398,6 +398,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     const landed = t.stream?.audioFormat ? t.stream.seek(clamped) : null;
     if (t.stream && landed !== null) {
       const committedRev = ++this.committedSeekRevision;
+      const wasAwaitingAudio = t.awaitingAudio;
       clearTimeout(this.preloadTimer);
       this.clearWaitingGrace();
       t.pausedDisplayTime = undefined;
@@ -432,24 +433,17 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         const ctxSuspended = Boolean(this.ctx && this.ctx.state !== 'running');
         const uncached = !landed.cached;
         const waitForFirstFrame =
-          uncached || t.waitingPublic || this.contextStalled || ctxSuspended;
+          wasAwaitingAudio || t.waitingPublic || this.contextStalled || ctxSuspended;
         t.underrun = uncached;
         t.awaitingAudio = waitForFirstFrame;
         t.awaitingFirstFrame = true;
         this.resetWorklet(t, startFrames, true);
-        if (landed.cached && !waitForFirstFrame) this.waitingDeferredTrackId = t.workletId;
+        if (!waitForFirstFrame) this.waitingDeferredTrackId = t.workletId;
         t.stream.setCallbacks(this.makeActiveCallbacks(t));
         t.stream.activate();
         t.stream.setPaused(false);
         this.postWorklet({ type: 'play' });
         this.refreshNext();
-        if (uncached && !t.waitingPublic) {
-          t.waitingPublic = true;
-          this.emit('waiting');
-          if (this.current !== t || this.committedSeekRevision !== committedRev || this.native) {
-            return;
-          }
-        }
       } else {
         t.awaitingAudio = true;
         t.awaitingFirstFrame = true;
@@ -711,7 +705,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
             t.waitingPublic = true;
             this.emit('waiting');
           }
-        }, CACHED_SEEK_WAIT_GRACE_MS);
+        }, SEEK_WAIT_GRACE_MS);
         return;
       }
       if (this.waitingDeferredTrackId === msg.trackId) {

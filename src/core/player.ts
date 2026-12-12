@@ -535,6 +535,11 @@ class APlayer {
     return this.list.audios[this.list.index] ?? null;
   }
 
+  get nextTrack(): API.NormalizedTrack | null {
+    const successor = this.successorIndex();
+    return successor === null ? null : (this.list.audios[successor] ?? null);
+  }
+
   get duration() {
     return Number.isNaN(this.audio.duration) ? 0 : this.audio.duration;
   }

@@ -75,11 +75,24 @@ test('system metadata changes at the gapless boundary and controls use the playb
     }
   });
   expect([firstArtwork.title, firstArtwork.bytes]).toEqual(['First', 'aplayer-test-artwork']);
-  // Both recordings fit inside the prefetch window. The displayed title follows the audible track.
+  // Both recordings fit inside the prefetch window and share the same cover URL.
+  // The displayed title follows the audible track and reuses the pinned blob: copy
+  // synchronously so the system media card never flashes an empty artwork frame.
   await expect
     .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
     .toBe('Second');
-  // The previous track's copy is revoked once its metadata is replaced.
+  expect(
+    await page.evaluate(
+      (src) => ({
+        reused: navigator.mediaSession.metadata?.artwork[0]?.src === src,
+        readable: fetch(src).then(
+          () => 'readable',
+          () => 'revoked',
+        ),
+      }),
+      firstArtwork.src,
+    ),
+  ).toMatchObject({ reused: true });
   expect(
     await page.evaluate(
       (src) =>
@@ -89,7 +102,7 @@ test('system metadata changes at the gapless boundary and controls use the playb
         ),
       firstArtwork.src,
     ),
-  ).toBe('revoked');
+  ).toBe('readable');
   const result = await page.evaluate(() => {
     const p = window.player;
     const { handlers, positions } = window.sessionProbe;
@@ -276,12 +289,29 @@ test('media session fastSeek scrubbing coalesces seeks while keeping system posi
     seekto({ action: 'seekto', seekTime: 1.2, fastSeek: false });
     const releaseCalls = [...calls];
 
-    // If a platform omits the final non-fastSeek event, the trailing scrub commits automatically.
+    // If a platform omits the final non-fastSeek event, the trailing scrub commits automatically,
+    // and a matching release right afterwards is deduplicated instead of restarting decode.
     seekto({ action: 'seekto', seekTime: 1.4, fastSeek: true });
     const beforeTimer = [...calls];
     await new Promise((resolve) => setTimeout(resolve, 260));
     const afterTimer = [...calls];
-    return { midCalls, midPosition, releaseCalls, beforeTimer, afterTimer };
+    seekto({ action: 'seekto', seekTime: 1.4, fastSeek: false });
+    const afterDedupRelease = [...calls];
+
+    // Back-to-back duplicate non-fastSeek clicks (e.g. macOS Control Center 1-5ms double-fire)
+    // only trigger a single seek.
+    seekto({ action: 'seekto', seekTime: 0.6, fastSeek: false });
+    seekto({ action: 'seekto', seekTime: 0.6, fastSeek: false });
+    const afterDoubleClick = [...calls];
+    return {
+      midCalls,
+      midPosition,
+      releaseCalls,
+      beforeTimer,
+      afterTimer,
+      afterDedupRelease,
+      afterDoubleClick,
+    };
   });
 
   expect(result.midCalls).toEqual([]);
@@ -289,6 +319,8 @@ test('media session fastSeek scrubbing coalesces seeks while keeping system posi
   expect(result.releaseCalls).toEqual([1.2]);
   expect(result.beforeTimer).toEqual([1.2]);
   expect(result.afterTimer).toEqual([1.2, 1.4]);
+  expect(result.afterDedupRelease).toEqual([1.2, 1.4]);
+  expect(result.afterDoubleClick).toEqual([1.2, 1.4, 0.6]);
 });
 
 test('gapless track transitions never flash MediaSession paused and fastSeek release never bounces to old position', async ({
@@ -352,4 +384,84 @@ test('gapless track transitions never flash MediaSession paused and fastSeek rel
   });
   expect(seekPositions.length).toBeGreaterThan(0);
   expect(seekPositions.every((pos) => typeof pos === 'number' && pos >= 1.15)).toBe(true);
+});
+
+test('different-cover gapless transition pre-pins next artwork without blank frame and revokes old blob', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    const handlers: Probe['handlers'] = new Map();
+    const positions: Probe['positions'] = [];
+    const metadataWrites: Array<{ title: string; artworkSrc: string }> = [];
+    let currentMeta: MediaMetadata | null = null;
+    window.sessionProbe = { handlers, positions };
+    (window as unknown as { metadataWrites: typeof metadataWrites }).metadataWrites = metadataWrites;
+    Object.defineProperty(navigator, 'mediaSession', {
+      configurable: true,
+      value: {
+        get metadata() {
+          return currentMeta;
+        },
+        set metadata(v: MediaMetadata | null) {
+          currentMeta = v;
+          if (v) metadataWrites.push({ title: v.title, artworkSrc: v.artwork[0]?.src ?? '' });
+        },
+        playbackState: 'none',
+        setPositionState: (state?: MediaPositionState) => positions.push(state),
+        setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+          if (handler) handlers.set(action, handler);
+          else handlers.delete(action);
+        },
+      },
+    });
+    window.player = new window.APlayer({
+      gapless: true,
+      loop: 'none',
+      preload: 'none',
+      audio: [
+        { name: 'One', artist: 'A', album: 'Alb', cover: '/art.jpg?v=1', url: '/native-fallback.wav?t=1' },
+        { name: 'Two', artist: 'A', album: 'Alb', cover: '/art.jpg?v=2', url: '/native-fallback.wav?t=2' },
+      ],
+      container: document.querySelector<HTMLElement>('#player')!,
+    });
+  });
+
+  await page.locator('.aplayer-pic').click();
+  const firstSrc = await page.evaluate(async () => {
+    for (;;) {
+      const src = navigator.mediaSession.metadata?.artwork[0]?.src ?? '';
+      if (src.startsWith('blob:')) return src;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  });
+  await expect
+    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
+    .toBe('Two');
+
+  const check = await page.evaluate(async (oldSrc) => {
+    const writes = (
+      window as unknown as { metadataWrites: Array<{ title: string; artworkSrc: string }> }
+    ).metadataWrites;
+    const twoWrites = writes.filter((w) => w.title === 'Two');
+    const oldStatus = await fetch(oldSrc).then(
+      () => 'readable',
+      () => 'revoked',
+    );
+    const secondSrc = navigator.mediaSession.metadata?.artwork[0]?.src ?? '';
+    window.player.destroy();
+    const secondAfterDestroy = await fetch(secondSrc).then(
+      () => 'readable',
+      () => 'revoked',
+    );
+    return { twoWrites, oldStatus, secondSrc, secondAfterDestroy };
+  }, firstSrc);
+
+  // Track Two transitioned directly with a ready blob: artwork (no empty-artwork flash).
+  expect(check.twoWrites.length).toBe(1);
+  expect(check.twoWrites[0]!.artworkSrc.startsWith('blob:')).toBe(true);
+  expect(check.twoWrites[0]!.artworkSrc).not.toBe(firstSrc);
+  expect(check.oldStatus).toBe('revoked');
+  expect(check.secondAfterDestroy).toBe('revoked');
 });

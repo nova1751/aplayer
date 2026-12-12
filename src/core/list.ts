@@ -1,5 +1,6 @@
 import type APlayer from './player';
 import type { Track, NormalizedTrack } from '../types';
+import { refreshMediaSessionNextArtwork } from './media-session';
 import { normalizeTracks } from './options';
 import utils from './utils';
 
@@ -134,6 +135,7 @@ class List {
       this.player.randomOrder = [...prefix, ...shuffledSuffix];
     }
     this.player.albumAudio?.refreshNext();
+    refreshMediaSessionNextArtwork(this.player);
   }
 
   remove(index: number) {
@@ -177,6 +179,7 @@ class List {
       }
     }
     this.player.albumAudio?.refreshNext();
+    refreshMediaSessionNextArtwork(this.player);
   }
 
   switch(index: number) {

@@ -1,5 +1,5 @@
 import type APlayer from './player';
-import { cancelPendingMediaSessionSeek } from './media-session';
+import { cancelPendingMediaSessionSeek, refreshMediaSessionNextArtwork } from './media-session';
 import utils from './utils';
 import Icons from './icons';
 
@@ -299,6 +299,7 @@ class Controller {
         String(this.player.options.order === 'random'),
       );
       this.player.albumAudio?.refreshNext();
+      refreshMediaSessionNextArtwork(this.player);
     });
   }
 
@@ -326,6 +327,7 @@ class Controller {
       }
       this.player.template.loop.setAttribute('aria-label', `Repeat: ${this.player.options.loop}`);
       this.player.albumAudio?.refreshNext();
+      refreshMediaSessionNextArtwork(this.player);
     });
   }
 
