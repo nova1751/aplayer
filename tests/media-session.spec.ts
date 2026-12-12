@@ -397,7 +397,8 @@ test('different-cover gapless transition pre-pins next artwork without blank fra
     const metadataWrites: Array<{ title: string; artworkSrc: string }> = [];
     let currentMeta: MediaMetadata | null = null;
     window.sessionProbe = { handlers, positions };
-    (window as unknown as { metadataWrites: typeof metadataWrites }).metadataWrites = metadataWrites;
+    (window as unknown as { metadataWrites: typeof metadataWrites }).metadataWrites =
+      metadataWrites;
     Object.defineProperty(navigator, 'mediaSession', {
       configurable: true,
       value: {
@@ -421,8 +422,20 @@ test('different-cover gapless transition pre-pins next artwork without blank fra
       loop: 'none',
       preload: 'none',
       audio: [
-        { name: 'One', artist: 'A', album: 'Alb', cover: '/art.jpg?v=1', url: '/native-fallback.wav?t=1' },
-        { name: 'Two', artist: 'A', album: 'Alb', cover: '/art.jpg?v=2', url: '/native-fallback.wav?t=2' },
+        {
+          name: 'One',
+          artist: 'A',
+          album: 'Alb',
+          cover: '/art.jpg?v=1',
+          url: '/native-fallback.wav?t=1',
+        },
+        {
+          name: 'Two',
+          artist: 'A',
+          album: 'Alb',
+          cover: '/art.jpg?v=2',
+          url: '/native-fallback.wav?t=2',
+        },
       ],
       container: document.querySelector<HTMLElement>('#player')!,
     });
@@ -436,9 +449,7 @@ test('different-cover gapless transition pre-pins next artwork without blank fra
       await new Promise((r) => setTimeout(r, 20));
     }
   });
-  await expect
-    .poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title))
-    .toBe('Two');
+  await expect.poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('Two');
 
   const check = await page.evaluate(async (oldSrc) => {
     const writes = (

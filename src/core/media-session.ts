@@ -90,10 +90,12 @@ function commitSeekTarget(
     offSeeked();
     if (committingFastSeek?.player === player) committingFastSeek = undefined;
   }
-  const accepted = (settled || player.audio.seeking) && !player.destroyed && player.currentTrack === track;
+  const accepted =
+    (settled || player.audio.seeking) && !player.destroyed && player.currentTrack === track;
   if (fromTimer && accepted) {
     const landed = player.audio.currentTime;
-    const redirected = settled && Number.isFinite(landed) && Math.abs(landed - time) >= SEEK_TOLERANCE;
+    const redirected =
+      settled && Number.isFinite(landed) && Math.abs(landed - time) >= SEEK_TOLERANCE;
     if (!redirected) {
       lastTimerCommit = { player, track, time, at: performance.now() };
     }
@@ -303,8 +305,7 @@ function seek(player: APlayer, seconds: number | undefined, fastSeek = false) {
   ) {
     return;
   }
-  const hadPendingFastSeek =
-    pendingFastSeek?.player === player && pendingFastSeek.track === track;
+  const hadPendingFastSeek = pendingFastSeek?.player === player && pendingFastSeek.track === track;
   clearPendingFastSeek();
   if (fastSeek) {
     lastSeek = { player, track, time: clamped, fastSeek: true, at: now };
