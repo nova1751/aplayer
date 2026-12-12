@@ -40,6 +40,7 @@ export default function handleOptions(input: Options = {}): PlayerOptions {
     container,
     audio: normalizeTracks(input.audio ?? input.music),
   };
-  if (options.audio.length <= 1 && options.loop === 'one') options.loop = 'all';
+  // Keep an explicit `loop: 'one'` even for a 0–1 track list: playlists are often filled
+  // later with `list.add()`, and one/all behave the same while a single track remains.
   return options;
 }

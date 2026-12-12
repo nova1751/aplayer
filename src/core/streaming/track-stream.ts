@@ -83,6 +83,8 @@ interface DownloadState {
   position: number;
   /** Set when a failure came from the network rather than from decoding. */
   transportError?: unknown;
+  /** Set when the connection stopped because the following bytes are already cached. */
+  skippedCached?: boolean;
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -286,6 +288,12 @@ export class TrackStream {
     return this.cacheVersion > 0 ? this.cacheVersion : undefined;
   }
 
+  /** EOF as recorded in the cache, or the confirmed length before `markEof` has run. */
+  private reachesKnownEnd(offset: number): boolean {
+    const length = this.knownLength();
+    return this.isAtEof(offset) || (length !== undefined && offset >= length);
+  }
+
   private knownLength(): number | undefined {
     return (
       this.confirmedLength ??
@@ -380,6 +388,14 @@ export class TrackStream {
       this.cache.unregisterDownload(this.downloadHandle);
       this.downloadHandle = undefined;
     }
+  }
+
+  private acquireCacheHandles(): void {
+    this.cachePin = this.cache.pin(this.cacheKey, 0);
+    this.cacheUnsubscribe = this.cache.subscribe(this.cacheKey, () => {
+      if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+      this.wakeData();
+    });
   }
 
   private releaseCacheHandles(): void {
@@ -507,11 +523,7 @@ export class TrackStream {
     this.started = true;
     const existingVer = this.cache.getVersion(this.cacheKey);
     if (existingVer > 0) this.cacheVersion = existingVer;
-    this.cachePin = this.cache.pin(this.cacheKey, 0);
-    this.cacheUnsubscribe = this.cache.subscribe(this.cacheKey, () => {
-      if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
-      this.wakeData();
-    });
+    this.acquireCacheHandles();
 
     const meta = this.cache.getMeta(this.cacheKey, this.expectedCacheVersion());
     if (meta) {
@@ -717,6 +729,8 @@ export class TrackStream {
     this.trimEndWindowFrames = 0;
     this.finished = false;
     this.failed = false;
+    // A failure released the pin and subscription; a seek that revives the stream needs them back.
+    if (!this.cacheUnsubscribe) this.acquireCacheHandles();
 
     const pcmScale =
       this.pcmSampleRate > 0 && fmt.sampleRate > 0 ? this.pcmSampleRate / fmt.sampleRate : 1;
@@ -879,11 +893,24 @@ export class TrackStream {
     }
   }
 
-  private async waitDownloadBackpressure(dGen: number): Promise<void> {
-    while (!this.aborted && dGen === this.downloadGen && this.needsDownloadBackpressure()) {
-      await new Promise<void>((resolve) => {
-        this.downloadWakeResolver = resolve;
-      });
+  private async waitDownloadBackpressure(
+    dGen: number,
+    handle: ActiveDownloadHandle,
+  ): Promise<void> {
+    // Use the caller's own handle: a superseded download waking late must not touch the new one.
+    try {
+      while (!this.aborted && dGen === this.downloadGen && this.needsDownloadBackpressure()) {
+        // A full preload has no consumer until its track starts, so another stream of the
+        // same URL must not wait on it. Active streams drain, so their downloads still count.
+        // Install the resolver before notifying: a listener may abort this stream synchronously.
+        const woken = new Promise<void>((resolve) => {
+          this.downloadWakeResolver = resolve;
+        });
+        this.cache.setDownloadStalled(handle, this.mode === 'preload');
+        await woken;
+      }
+    } finally {
+      this.cache.setDownloadStalled(handle, false);
     }
   }
 
@@ -910,6 +937,17 @@ export class TrackStream {
         this.dataWakeResolver = resolve;
       });
     }
+  }
+
+  /**
+   * Cache bytes a 200 response repeats before the requested offset. Without this, a server
+   * that ignores Range leaves a permanent gap, and every later seek into it refetches from 0.
+   */
+  private cacheRepeatedBytes(offset: number, bytes: Uint8Array): void {
+    if (bytes.byteLength === 0) return;
+    const ver = this.expectedCacheVersion();
+    if (ver !== undefined && this.cache.getVersion(this.cacheKey) !== ver) return;
+    this.cache.put(this.cacheKey, offset, bytes, ver);
   }
 
   private storeChunk(offset: number, chunk: Uint8Array, dGen: number): boolean {
@@ -967,6 +1005,8 @@ export class TrackStream {
     try {
       const response = await fetch(url, { ...init, signal: stallController.signal });
       if (!response.ok) {
+        // Release the error body now so it does not hold the connection until GC.
+        void response.body?.cancel().catch(() => {});
         throw new AudioHttpError(
           response.status,
           response.headers.get('content-range') ?? undefined,
@@ -1124,6 +1164,18 @@ export class TrackStream {
         const before = state.position;
         try {
           await this.readConnection(dGen, state, dlHandle);
+          if (state.skippedCached) {
+            state.skippedCached = false;
+            if (this.aborted || dGen !== this.downloadGen) return;
+            if (!this.reachesKnownEnd(state.position)) {
+              // This connection made progress, so the next one gets a fresh resume budget.
+              resumes = 0;
+              // Resume after the cached run, once playback needs more data.
+              await this.waitDownloadBackpressure(dGen, dlHandle);
+              if (this.aborted || dGen !== this.downloadGen) return;
+              continue;
+            }
+          }
           if (!this.aborted && dGen === this.downloadGen) {
             this.downloadReachedEof = true;
             this.downloadEofOffset = state.position;
@@ -1191,8 +1243,9 @@ export class TrackStream {
             resumes < MAX_RESUMES;
           if (!resumable) throw error;
           await this.delay(RESUME_DELAY * 2 ** resumes++);
+          if (this.aborted || dGen !== this.downloadGen) return;
           // Reconnect only once audio or cache growth is needed (a long pause stays offline).
-          await this.waitDownloadBackpressure(dGen);
+          await this.waitDownloadBackpressure(dGen, dlHandle);
           if (this.aborted || dGen !== this.downloadGen) return;
         }
       }
@@ -1442,6 +1495,7 @@ export class TrackStream {
           this.readResponseBytesWithStallTimeout(response, controller, stallMs),
         );
         if (this.aborted || dGen !== this.downloadGen) return;
+        if (skip > 0) this.cacheRepeatedBytes(bodyStart, all.subarray(0, skip));
         const slice = skip > 0 ? all.subarray(skip) : all;
         const chunkOffset = state.position;
         state.position += slice.byteLength;
@@ -1479,7 +1533,7 @@ export class TrackStream {
 
       reader = response.body.getReader();
       while (!this.aborted && dGen === this.downloadGen) {
-        await this.waitDownloadBackpressure(dGen);
+        await this.waitDownloadBackpressure(dGen, dlHandle);
         if (this.aborted || dGen !== this.downloadGen) break;
 
         const stallMs = this.hasProducedAudio ? STREAM_STALL_MS : STARTUP_STALL_MS;
@@ -1514,6 +1568,8 @@ export class TrackStream {
         if (!value || value.byteLength === 0) continue;
         let chunk = value;
         if (skip > 0) {
+          const repeated = chunk.byteLength <= skip ? chunk : chunk.subarray(0, skip);
+          this.cacheRepeatedBytes(state.position - skip, repeated);
           if (chunk.byteLength <= skip) {
             skip -= chunk.byteLength;
             continue;
@@ -1548,6 +1604,23 @@ export class TrackStream {
         if (!this.storeChunk(chunkOffset, chunk, dGen)) return;
         this.wakeData();
         if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+        if (this.acceptRanges === true && !this.overflowPart) {
+          // An earlier pass or a peer stream already cached what follows: close this connection
+          // and continue after it instead of downloading the same bytes again.
+          const ver = this.expectedCacheVersion();
+          const cachedEnd = this.cache.contiguousEnd(this.cacheKey, state.position, ver);
+          if (
+            cachedEnd > state.position &&
+            (cachedEnd - state.position >= RANGE_SEEK_REUSE_BYTES ||
+              this.reachesKnownEnd(cachedEnd))
+          ) {
+            state.position = cachedEnd;
+            this.downloadPosition = cachedEnd;
+            dlHandle.position = cachedEnd;
+            state.skippedCached = true;
+            return;
+          }
+        }
       }
     } finally {
       if (!completed && !controller.signal.aborted) {

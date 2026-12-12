@@ -1068,3 +1068,31 @@ test('StreamingResampler finishSegmentWithLookahead emits exact split segments b
     (splitShort.flush()?.[0]?.length ?? 0);
   assert.equal(seg1Len + seg2Len, refShortLen);
 });
+
+test('SongCache ignores a stalled download when deciding coverage and wakes waiters once', () => {
+  // A same-URL preload that filled its prebuffer stops reading. If it still counted as
+  // covering the bytes ahead, a foreground stream (e.g. loop:'one' rewound to the start)
+  // would wait for it forever instead of fetching the gap itself.
+  const cache = new SongCache(1024);
+  let wakes = 0;
+  const unsubscribe = cache.subscribe('u', () => wakes++);
+  const preload = cache.registerDownload('u', 0, 100);
+  assert.equal(cache.hasCoveringDownload('u', 500), true);
+
+  cache.setDownloadStalled(preload, true);
+  assert.equal(wakes, 1, 'stalling wakes readers waiting on this download');
+  assert.equal(cache.hasCoveringDownload('u', 500), false, 'a stalled download covers nothing');
+  cache.setDownloadStalled(preload, true);
+  assert.equal(wakes, 1, 'repeating the same state does not notify again');
+
+  cache.setDownloadStalled(preload, false);
+  assert.equal(cache.hasCoveringDownload('u', 500), true, 'a resumed download covers again');
+
+  // An active download of the same URL still counts while the preload is stalled.
+  cache.setDownloadStalled(preload, true);
+  const foreground = cache.registerDownload('u', 0, 300);
+  assert.equal(cache.hasCoveringDownload('u', 500), true);
+  cache.unregisterDownload(foreground);
+  cache.unregisterDownload(preload);
+  unsubscribe();
+});

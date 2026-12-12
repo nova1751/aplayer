@@ -51,6 +51,8 @@ export interface ActiveDownloadHandle {
   readonly key: string;
   version: number;
   position: number;
+  /** A preload paused by its prebuffer limit; it will not advance until that track becomes active. */
+  stalled?: boolean;
 }
 
 export interface MetaUpdateResult {
@@ -253,7 +255,15 @@ export class SongCache {
     this.pruneSource(handle.key);
   }
 
-  /** Whether any active download for `(key, version)` is positioned within `maxDistance` bytes before `offset`. */
+  setDownloadStalled(handle: ActiveDownloadHandle, stalled: boolean): void {
+    if (Boolean(handle.stalled) === stalled) return;
+    handle.stalled = stalled;
+    // Wake readers waiting on this download so they can fetch the gap themselves.
+    const source = stalled && this.downloads.has(handle) ? this.sources.get(handle.key) : undefined;
+    if (source) this.notify(source);
+  }
+
+  /** Whether any advancing download for `(key, version)` is positioned within `maxDistance` bytes before `offset`. */
   hasCoveringDownload(
     key: string,
     offset: number,
@@ -263,7 +273,7 @@ export class SongCache {
     const source = this.sources.get(key);
     const ver = expectedVersion && expectedVersion > 0 ? expectedVersion : source?.version;
     for (const dl of this.downloads) {
-      if (dl.key !== key) continue;
+      if (dl.key !== key || dl.stalled) continue;
       if (ver !== undefined && dl.version !== 0 && dl.version !== ver) continue;
       if (dl.position <= offset && offset - dl.position <= maxDistance) return true;
     }
