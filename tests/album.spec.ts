@@ -1254,12 +1254,29 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
   page,
 }) => {
   const seconds = 120;
-  const body = wav(0, rate * seconds);
 
   await page.goto('/');
   await page.evaluate(
-    async (bytes) => {
-      const file = new Uint8Array(bytes);
+    async ({ frames, sampleRate }) => {
+      // Built in the page: passing a 10 MB array through evaluate() stalls slower CI runners.
+      const file = new Uint8Array(44 + frames * 2);
+      const view = new DataView(file.buffer);
+      const ascii = (at: number, text: string) => {
+        for (let i = 0; i < text.length; i++) file[at + i] = text.charCodeAt(i);
+      };
+      ascii(0, 'RIFF');
+      view.setUint32(4, file.byteLength - 8, true);
+      ascii(8, 'WAVEfmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      ascii(36, 'data');
+      view.setUint32(40, frames * 2, true);
+      file.fill(0x10, 44);
       const requests: string[] = [];
       const origFetch = window.fetch.bind(window);
       // A throttled Range-capable origin (64 KiB every 10 ms), so a forward seek leaves a real gap.
@@ -1301,13 +1318,13 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
       const { default: APlayer } = await import(url);
       const player = new APlayer({
         container: document.querySelector<HTMLElement>('#player')!,
-        gapless: { sampleRate: 44100 },
+        gapless: { sampleRate },
         preload: 'none',
         audio: [{ name: 'Fill', url: '/fill-cache/track.wav' }],
       });
       Object.assign(window, { player, fillRequests: requests });
     },
-    [...body],
+    { frames: rate * seconds, sampleRate: rate },
   );
   type Win = {
     player: { audio: HTMLMediaElement; seek: (time: number) => void };
