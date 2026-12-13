@@ -1440,6 +1440,12 @@ export class AlbumAudio extends EventTarget implements MediaClock {
    * Report that like a media element would, so the player shows the play button again.
    */
   private async unlock(ctx: AudioContext, revision: number) {
+    // WebKit treats resume() on a running context as a new playback start and makes the
+    // context its current media session. Its Now Playing handler drops `seekto` and reports
+    // no seeking support, so a track switch would disable Control Center scrubbing.
+    // Read into a local so TypeScript keeps `ctx.state` unnarrowed across the awaits below.
+    const initialState: AudioContextState = ctx.state;
+    if (initialState === 'running') return;
     // After a user gesture, a slow audio device may take a while to open. Only a page
     // nobody has interacted with yet can be blocked, so only then give up waiting.
     if (navigator.userActivation?.hasBeenActive !== false) {

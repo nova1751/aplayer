@@ -78,12 +78,21 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
       window.AudioContext = class extends Original {
         private connected?: Promise<void>;
         private reference?: AudioBufferSourceNode;
+        private readonly loadModule: (url: string) => Promise<void>;
         constructor(options?: AudioContextOptions) {
           super({ sampleRate: 48000, ...options });
+          // APlayer awaits its own worklet module before playback, and skips resume() on a
+          // context that already runs (Chromium), so gate playback on the tap there too.
+          const worklet = this.audioWorklet;
+          const addModule = worklet.addModule.bind(worklet);
+          this.loadModule = (url) => addModule(url);
+          worklet.addModule = async (url, moduleOptions) => {
+            await Promise.all([addModule(url, moduleOptions), this.connected]);
+          };
         }
         override createGain() {
           const gain = super.createGain();
-          this.connected = this.audioWorklet.addModule(tapModule).then(() => {
+          this.connected = this.loadModule(tapModule).then(() => {
             const tap = new AudioWorkletNode(this, 'tap', { numberOfInputs: 2 });
             tap.port.onmessage = ({ data }) => Object.assign(window, { rendered: data });
             gain.connect(tap, 0, 0);
@@ -91,15 +100,18 @@ test('album renders both boundaries frame for frame through APlayer @mobile', as
             this.reference = super.createBufferSource();
             this.reference.buffer = (window as Window & { master?: AudioBuffer }).master!;
             this.reference.connect(tap, 0, 1);
+            if (this.state === 'running') this.startReference();
           });
           return gain;
         }
         override async resume() {
           await Promise.all([super.resume(), this.connected]);
-          if (this.reference) {
-            this.reference.start();
-            this.reference = undefined;
-          }
+          this.startReference();
+        }
+        private startReference() {
+          if (!this.reference) return;
+          this.reference.start();
+          this.reference = undefined;
         }
       };
     },
@@ -1238,6 +1250,215 @@ test('loop: one reuses the shared SongCache without fetching the track a second 
   expect(requests).toBe(1);
 });
 
+test('a seek commits the listener: the whole file caches once, gaps included, and later seeks fetch nothing', async ({
+  page,
+}) => {
+  const seconds = 120;
+  const body = wav(0, rate * seconds);
+
+  await page.goto('/');
+  await page.evaluate(
+    async (bytes) => {
+      const file = new Uint8Array(bytes);
+      const requests: string[] = [];
+      const origFetch = window.fetch.bind(window);
+      // A throttled Range-capable origin (64 KiB every 10 ms), so a forward seek leaves a real gap.
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (!url.includes('/fill-cache/track.wav')) return origFetch(input, init);
+        const range = new Headers(init?.headers).get('Range');
+        requests.push(range ?? 'full');
+        const start = range ? Number(/^bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0;
+        const signal = init?.signal;
+        let offset = start;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            if (signal?.aborted) {
+              controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            if (offset >= file.byteLength) {
+              controller.close();
+              return;
+            }
+            const end = Math.min(file.byteLength, offset + 64 * 1024);
+            controller.enqueue(file.slice(offset, end));
+            offset = end;
+          },
+        });
+        const headers: Record<string, string> = {
+          'content-type': 'audio/wav',
+          'accept-ranges': 'bytes',
+          'content-length': String(file.byteLength - start),
+        };
+        if (range)
+          headers['content-range'] = `bytes ${start}-${file.byteLength - 1}/${file.byteLength}`;
+        return new Response(stream, { status: range ? 206 : 200, headers });
+      };
+      const url = '/aplayer.mjs';
+      const { default: APlayer } = await import(url);
+      const player = new APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless: { sampleRate: 44100 },
+        preload: 'none',
+        audio: [{ name: 'Fill', url: '/fill-cache/track.wav' }],
+      });
+      Object.assign(window, { player, fillRequests: requests });
+    },
+    [...body],
+  );
+  type Win = {
+    player: { audio: HTMLMediaElement; seek: (time: number) => void };
+    fillRequests: string[];
+  };
+  const requests = () => page.evaluate(() => [...(window as unknown as Win).fillRequests]);
+
+  await page.locator('#player .aplayer-button').click();
+  await page.waitForFunction(() => (window as unknown as Win).player.audio.currentTime > 0.3);
+  // Jump far past the cached prefix: filling must cover the skipped middle too.
+  await page.evaluate(() => (window as unknown as Win).player.seek(90));
+  await page.waitForFunction(
+    (duration) => {
+      const { buffered } = (window as unknown as Win).player.audio;
+      return buffered.length === 1 && buffered.start(0) === 0 && buffered.end(0) >= duration - 0.05;
+    },
+    seconds,
+    { timeout: 15000 },
+  );
+  const afterFill = await requests();
+  expect(
+    afterFill.length,
+    `a forward seek and its gap need separate requests: ${afterFill}`,
+  ).toBeGreaterThan(1);
+  expect(new Set(afterFill).size, `no byte range is fetched twice: ${afterFill}`).toBe(
+    afterFill.length,
+  );
+  for (const time of [5, 40, 100, 60]) {
+    await page.evaluate((t) => (window as unknown as Win).player.seek(t), time);
+    await page.waitForTimeout(150);
+  }
+  expect(await requests()).toEqual(afterFill);
+});
+
+test('a committed listener buffers about 30 s ahead of a file too large to cache whole', async ({
+  page,
+}) => {
+  // Hi-res bitrate (96 kHz, 24-bit stereo): the pre-commit 2 MiB window covers only ~3.6 s.
+  const seconds = 120;
+  const sampleRate = 96000;
+  const bytesPerSecond = sampleRate * 6;
+
+  // 6 GB devices get a 128 MiB cache, so this 69 MB file is too large to download whole.
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'deviceMemory', {
+      configurable: true,
+      get: () => 6,
+    });
+  });
+  await page.goto('/');
+  await page.evaluate(
+    async ({ frames, sampleRate }) => {
+      // Built in the page: a 69 MB array is too large to pass through evaluate().
+      const file = new Uint8Array(44 + frames * 6);
+      const view = new DataView(file.buffer);
+      const ascii = (at: number, text: string) => {
+        for (let i = 0; i < text.length; i++) file[at + i] = text.charCodeAt(i);
+      };
+      ascii(0, 'RIFF');
+      view.setUint32(4, file.byteLength - 8, true);
+      ascii(8, 'WAVEfmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 2, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 6, true);
+      view.setUint16(32, 6, true);
+      view.setUint16(34, 24, true);
+      ascii(36, 'data');
+      view.setUint32(40, frames * 6, true);
+      file.fill(0x10, 44);
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (!url.includes('/forward-buffer/track.wav')) return origFetch(input, init);
+        const range = new Headers(init?.headers).get('Range');
+        const start = range ? Number(/^bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0;
+        const signal = init?.signal;
+        let offset = start;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            if (signal?.aborted) {
+              controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            if (offset >= file.byteLength) {
+              controller.close();
+              return;
+            }
+            const end = Math.min(file.byteLength, offset + 64 * 1024);
+            controller.enqueue(file.slice(offset, end));
+            offset = end;
+          },
+        });
+        const headers: Record<string, string> = {
+          'content-type': 'audio/wav',
+          'accept-ranges': 'bytes',
+          'content-length': String(file.byteLength - start),
+        };
+        if (range)
+          headers['content-range'] = `bytes ${start}-${file.byteLength - 1}/${file.byteLength}`;
+        return new Response(stream, { status: range ? 206 : 200, headers });
+      };
+      const url = '/aplayer.mjs';
+      const { default: APlayer } = await import(url);
+      const player = new APlayer({
+        container: document.querySelector<HTMLElement>('#player')!,
+        gapless: true,
+        preload: 'none',
+        audio: [{ name: 'Forward', url: '/forward-buffer/track.wav' }],
+      });
+      Object.assign(window, { player });
+    },
+    { frames: sampleRate * seconds, sampleRate },
+  );
+  type Cache = { contiguousEnd: (key: string, from: number) => number };
+  type Win = {
+    player: {
+      audio: HTMLMediaElement;
+      seek: (time: number) => void;
+      albumAudio: { songCache: Cache; current?: { stream?: { url: string } } };
+    };
+  };
+  // Seconds of audio the player holds in its byte cache, contiguous from the playback position.
+  const cachedAhead = () =>
+    page.evaluate((bps) => {
+      const { player } = window as unknown as Win;
+      const key = player.albumAudio.current?.stream?.url;
+      if (!key) return 0;
+      const playing = player.audio.currentTime;
+      const end = player.albumAudio.songCache.contiguousEnd(key, 44 + Math.floor(playing * bps));
+      return (end - 44) / bps - playing;
+    }, bytesPerSecond);
+
+  await page.locator('#player .aplayer-button').click();
+  await page.waitForFunction(() => (window as unknown as Win).player.audio.currentTime > 0.3);
+  await page.waitForTimeout(1000);
+  expect(await cachedAhead(), 'before committing, only a short window is cached').toBeLessThan(15);
+
+  // The seek commits the listener; buffering then runs about 30 s past the decoder.
+  await page.evaluate(() => (window as unknown as Win).player.seek(10));
+  await expect.poll(cachedAhead, { timeout: 10000 }).toBeGreaterThan(28);
+  await page.waitForTimeout(1000);
+  expect(
+    await cachedAhead(),
+    'the forward buffer is bounded instead of fetching the whole file',
+  ).toBeLessThan(45);
+});
+
 test('AudioWorklet processorerror recovers cleanly to native playback from confirmed position', async ({
   page,
 }) => {
@@ -1408,7 +1629,7 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
     async ({ fullBytes, prefixLen }) => {
       const full = new Uint8Array(fullBytes);
       const origFetch = window.fetch.bind(window);
-      let rangeHits = 0;
+      const rangeStarts: number[] = [];
       const msStates: Array<{ title: string | undefined; state: string }> = [];
       let currentPb: MediaSessionPlaybackState = 'none';
       let currentMeta: MediaMetadata | null = null;
@@ -1438,9 +1659,9 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
         if (url.includes('/slow-range/track-1.wav')) {
           const range = new Headers(init?.headers).get('Range');
           if (range) {
-            rangeHits++;
             const match = /bytes=(\d+)-/.exec(range);
             const start = match ? Number(match[1]) : 0;
+            rangeStarts.push(start);
             // Exceed STARTUP_STALL_MS (4000ms) while staying within STREAM_STALL_MS (12000ms),
             // honoring AbortSignal so a premature 4s timeout fails this test reliably.
             await new Promise<void>((resolve, reject) => {
@@ -1506,7 +1727,7 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
       Object.assign(window, {
         player,
         getSlowRangeReport: () => ({
-          rangeHits,
+          rangeStarts: [...rangeStarts],
           gaplessAdoptOnSwitch,
           paused: player.paused,
           playbackState: navigator.mediaSession.playbackState,
@@ -1531,7 +1752,7 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
     (
       window as unknown as {
         getSlowRangeReport: () => {
-          rangeHits: number;
+          rangeStarts: number[];
           gaplessAdoptOnSwitch: boolean;
           paused: boolean;
           playbackState: string;
@@ -1541,7 +1762,11 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
       }
     ).getSlowRangeReport(),
   );
-  expect(report.rangeHits).toBe(1);
+  // The seek issues exactly one Range request at its target, never retried or duplicated.
+  // A later request may start before it, filling the gap the seek skipped.
+  const [seekStart = 0] = report.rangeStarts;
+  expect(seekStart).toBeGreaterThan(44 + rate * 5 * 2 - 64 * 1024);
+  expect(report.rangeStarts.filter((start) => start >= seekStart)).toEqual([seekStart]);
   expect(report.gaplessAdoptOnSwitch).toBe(true);
   expect(report.paused).toBe(false);
   expect(report.playbackState).toBe('playing');

@@ -1,8 +1,15 @@
 import { type ContainerKind, createDemuxer, detectContainer } from './demuxer';
 import { downmixToStereo } from './downmix';
+import { FLAC_SEEK_LEAD_SECONDS } from './flac-demuxer';
+import { flacDescriptionForm, flacDescriptionToDfla } from './flac-description';
 import { mp3DecoderDelay } from './mp3-decoder-delay';
 import { StreamingResampler } from './resampler';
-import { type ActiveDownloadHandle, type CachePin, SongCache } from './song-cache';
+import {
+  type ActiveDownloadHandle,
+  type CachePin,
+  DEFAULT_PROTECT_AHEAD,
+  SongCache,
+} from './song-cache';
 import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 import { decodePcmPacket } from './wav-demuxer';
 
@@ -64,12 +71,58 @@ const DECODE_STALL_MS = 5000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
 const HIGH_WATER_SECONDS = 6;
 const LOW_WATER_SECONDS = 2.5;
-/** Files up to this size download eagerly into the sparse LRU cache so seeks hit RAM immediately. */
-const EAGER_CACHE_BYTES = 24 * 1024 * 1024;
-/** Upper bound on unread raw bytes buffered ahead of the decoder for very large files. */
+/**
+ * Seconds of playback after which the listener is treated as committed to the track, and a file
+ * that fits the cache downloads to the end so later seeks hit RAM. Before that (and on Save-Data
+ * or 2G connections) only a short window ahead is fetched, so skipping a track wastes little.
+ */
+const FILL_AFTER_SECONDS = 15;
+/** Largest share of the cache budget one file may occupy when downloading to the end. */
+const FILL_CACHE_SHARE = 0.5;
+
+/** The user asked to save data, or the connection is too slow to fetch whole tracks ahead. */
+function prefersReducedData(): boolean {
+  const connection =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } })
+          .connection
+      : undefined;
+  return (
+    connection?.saveData === true ||
+    connection?.effectiveType === 'slow-2g' ||
+    connection?.effectiveType === '2g'
+  );
+}
+/** Upper bound on unread raw bytes buffered ahead of the decoder before the listener commits. */
 const MAX_UNCACHED_AHEAD_BYTES = 2 * 1024 * 1024;
+/**
+ * Audio buffered ahead of the decoder once the listener commits to a file too large to cache
+ * whole (the hls.js default), so network hiccups do not stall playback.
+ */
+const FORWARD_BUFFER_SECONDS = 30;
+/** Largest share of the cache budget the committed forward buffer may occupy. */
+const FORWARD_BUFFER_CACHE_SHARE = 0.25;
 /** Minimum buffered seconds ahead of a seek target before using the short cached-seek cushion. */
 const CACHED_SEEK_MIN_AHEAD_SECONDS = 1.5;
+/**
+ * Cached audio, in seconds ahead of the decoder, below which a large file reopens the network.
+ * Seeking back into (or restarting over) a cached region defers its Range request until then.
+ * The decoder itself already runs up to HIGH_WATER_SECONDS ahead of playback, so playback keeps
+ * roughly RESUME_AHEAD_SECONDS + HIGH_WATER_SECONDS of headroom to cover CDN first-byte latency.
+ */
+const RESUME_AHEAD_SECONDS = 4;
+/**
+ * Largest cached slice handed to the decoder per step. Merged cache parts can span megabytes
+ * (tens of seconds of audio); reading them whole would bypass decode backpressure, flood the
+ * worklet queue, and run the read position straight to the cached end.
+ */
+const MAX_DECODE_SLICE_BYTES = 64 * 1024;
+
+function capDecodeSlice(bytes: Uint8Array): Uint8Array {
+  return bytes.byteLength > MAX_DECODE_SLICE_BYTES
+    ? bytes.subarray(0, MAX_DECODE_SLICE_BYTES)
+    : bytes;
+}
 /** Maximum byte gap over which a seek reuses an active sequential download instead of issuing a Range request. */
 const RANGE_SEEK_REUSE_BYTES = 256 * 1024;
 /** Consecutive reconnects without progress before a mid-track network failure is final. */
@@ -149,6 +202,8 @@ export class TrackStream {
   private mode: 'active' | 'preload';
   private readonly foreground: boolean;
   private pausedByUser = false;
+  /** Set once the listener seeks or plays past {@link FILL_AFTER_SECONDS}; see {@link shouldFill}. */
+  private listenIntent = false;
   private aborted = false;
   private finished = false;
   private failed = false;
@@ -341,11 +396,11 @@ export class TrackStream {
 
   private readCachedSlice(offset: number): Uint8Array | null {
     const fromCache = this.cache.readSlice(this.cacheKey, offset, this.expectedCacheVersion());
-    if (fromCache) return fromCache;
+    if (fromCache) return capDecodeSlice(fromCache);
     const ov = this.overflowPart;
     if (ov && offset >= ov.start && offset < ov.start + ov.bytes.byteLength) {
       const inner = offset - ov.start;
-      return inner > 0 ? ov.bytes.subarray(inner) : ov.bytes;
+      return capDecodeSlice(inner > 0 ? ov.bytes.subarray(inner) : ov.bytes);
     }
     return null;
   }
@@ -359,6 +414,74 @@ export class TrackStream {
       end = this.cache.contiguousEnd(this.cacheKey, end, ver);
     }
     return end;
+  }
+
+  /**
+   * Whether to download the rest of the file now instead of a short window: it fits the cache,
+   * data saving is off, and the listener seeked or kept playing past {@link FILL_AFTER_SECONDS}.
+   */
+  private shouldFill(): boolean {
+    if (this.mode !== 'active' || prefersReducedData()) return false;
+    const estLength = this.estimatedLength();
+    if (estLength === undefined || estLength > Math.floor(this.cache.maxBytes * FILL_CACHE_SHARE)) {
+      return false;
+    }
+    return this.hasListenIntent();
+  }
+
+  /** Whether the listener seeked or kept playing past {@link FILL_AFTER_SECONDS}. */
+  private hasListenIntent(): boolean {
+    if (!this.listenIntent && (this.callbacks.getPlaybackTime?.() ?? 0) >= FILL_AFTER_SECONDS) {
+      this.listenIntent = true;
+    }
+    return this.listenIntent;
+  }
+
+  /**
+   * Unread bytes to keep ahead of the decoder: a short window until the listener commits
+   * (skipping a track wastes little), then {@link FORWARD_BUFFER_SECONDS} bounded by the cache.
+   */
+  private forwardBufferBytes(): number {
+    if (this.mode !== 'active' || prefersReducedData() || !this.hasListenIntent()) {
+      return MAX_UNCACHED_AHEAD_BYTES;
+    }
+    const duration = this.format?.duration;
+    const estLength = this.estimatedLength();
+    if (!duration || duration <= 0 || !estLength) return MAX_UNCACHED_AHEAD_BYTES;
+    const target = (estLength / duration) * FORWARD_BUFFER_SECONDS;
+    const ceiling = Math.floor(this.cache.maxBytes * FORWARD_BUFFER_CACHE_SHARE);
+    return Math.max(MAX_UNCACHED_AHEAD_BYTES, Math.min(target, ceiling));
+  }
+
+  /** Bytes covering {@link RESUME_AHEAD_SECONDS} of audio, or a conservative default before the format is known. */
+  private resumeAheadBytes(): number {
+    const duration = this.format?.duration;
+    const estLength = this.estimatedLength();
+    if (duration && duration > 0 && estLength) {
+      return (estLength / duration) * RESUME_AHEAD_SECONDS;
+    }
+    return MAX_UNCACHED_AHEAD_BYTES;
+  }
+
+  /** Whether enough cached audio lies ahead of `readPos` to postpone reopening the network. */
+  private canDeferDownload(readPos: number, cachedEnd: number): boolean {
+    return !this.shouldFill() && cachedEnd - readPos > this.resumeAheadBytes();
+  }
+
+  /**
+   * Reopen the network once the decoder nears the end of the cached run, instead of on every
+   * seek or restart. Otherwise each seek back into cached audio issues a Range request, and
+   * alternating far seeks abort and reopen downloads on every move.
+   */
+  private maybeResumeDownload(readPos: number): void {
+    if (this.aborted || this.failed || this.downloadActive || this.downloadError !== undefined) {
+      return;
+    }
+    const cachedEnd = this.contiguousAvailableEnd(readPos);
+    if (this.isAtEof(cachedEnd) || this.canDeferDownload(readPos, cachedEnd)) return;
+    if (this.isOffsetCoveredByDownload(cachedEnd, this.rangeReuseDistance())) return;
+    this.downloadReachedEof = false;
+    void this.runDownload(++this.downloadGen, cachedEnd);
   }
 
   private rangeReuseDistance(): number {
@@ -548,7 +671,11 @@ export class TrackStream {
     ) {
       // A peer stream for the same URL (e.g. loop:'one') is already downloading toward `cachedEnd`.
     } else if (cachedEnd > 0 && meta?.acceptRanges === true) {
-      void this.runDownload(++this.downloadGen, cachedEnd);
+      // A cached prefix (e.g. a preload of a recently played track) starts from memory;
+      // the decode loop reopens the network once it nears the cached end.
+      if (!this.canDeferDownload(0, cachedEnd)) {
+        void this.runDownload(++this.downloadGen, cachedEnd);
+      }
     } else {
       void this.runDownload(++this.downloadGen, 0);
     }
@@ -714,6 +841,8 @@ export class TrackStream {
     const seekLengthHint = this.container === 'wav' ? this.knownLength() : this.estimatedLength();
     const plan = demuxer.seekPlan(targetSeconds, seekLengthHint);
     if (!plan) return null;
+    // Seeking signals intent to stay on this track, so a file that fits starts filling the cache.
+    this.listenIntent = true;
 
     const gen = ++this.streamGen;
     this.pendingVersionReseek = undefined;
@@ -791,7 +920,7 @@ export class TrackStream {
         if (!downloadCoversGap) {
           const resumeAt = this.contiguousAvailableEnd(plan.byteOffset);
           const stillIncomplete = eofBound === undefined || resumeAt < eofBound;
-          if (stillIncomplete) {
+          if (stillIncomplete && !this.canDeferDownload(plan.byteOffset, resumeAt)) {
             void this.runDownload(++this.downloadGen, resumeAt);
           }
         } else if (this.downloadError !== undefined) {
@@ -874,13 +1003,16 @@ export class TrackStream {
       return this.prebufferedFrames >= Math.ceil(PRELOAD_BUFFER_SECONDS * this.targetSampleRate);
     }
     if (this.pausedByUser && this.hasProducedAudio) return true;
-    const estLength = this.estimatedLength();
-    const eagerLimit = Math.min(EAGER_CACHE_BYTES, Math.floor(this.cache.maxBytes * 0.5));
-    // Small/medium files download freely into the sparse LRU cache so the progress bar
-    // fills smoothly and subsequent seeks hit RAM with zero CDN round-trips.
-    if (estLength !== undefined && estLength <= eagerLimit) return false;
+    // Once the listener is committed, a file that fits downloads to the end so the progress bar
+    // fills and later seeks hit RAM with zero CDN round-trips.
+    if (this.shouldFill()) return false;
     const unreadBytes = this.contiguousAvailableEnd(this.decodeOffset) - this.decodeOffset;
-    if (unreadBytes >= MAX_UNCACHED_AHEAD_BYTES) return true;
+    const aheadBytes = this.forwardBufferBytes();
+    // Keep the whole forward buffer safe from LRU eviction, or it would be refetched.
+    if (this.cachePin) this.cachePin.protectAhead = Math.max(DEFAULT_PROTECT_AHEAD, aheadBytes);
+    if (unreadBytes >= aheadBytes) return true;
+    // A committed listener fills the forward buffer even while the decoded queue is full.
+    if (aheadBytes > MAX_UNCACHED_AHEAD_BYTES) return false;
     const queued = this.callbacks.getQueuedFrames();
     return queued >= Math.ceil(HIGH_WATER_SECONDS * this.targetSampleRate) && unreadBytes > 0;
   }
@@ -1148,7 +1280,7 @@ export class TrackStream {
     }
   }
 
-  private async runDownload(dGen: number, startOffset: number): Promise<void> {
+  private async runDownload(dGen: number, startOffset: number, background = false): Promise<void> {
     const state: DownloadState = {
       startOffset,
       position: startOffset,
@@ -1184,6 +1316,7 @@ export class TrackStream {
             this.cache.markEof(this.cacheKey, state.position, ver);
             if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
             this.wakeData();
+            this.scheduleGapFill(dGen);
           }
           return;
         } catch (error) {
@@ -1251,7 +1384,7 @@ export class TrackStream {
       }
     } catch (error) {
       if (this.aborted || dGen !== this.downloadGen) return;
-      this.downloadError = error;
+      if (!background) this.downloadError = error;
       this.wakeData();
     } finally {
       if (this.downloadHandle === dlHandle) {
@@ -1264,6 +1397,22 @@ export class TrackStream {
         this.wakeData();
       }
     }
+  }
+
+  /**
+   * Once a filling download reaches the end, fetch the earliest gap left behind (e.g. by a
+   * forward seek) so the whole file ends up cached. Cached runs along the way are skipped.
+   * Without Range support a gap could only be refetched from byte 0, so it is left alone.
+   */
+  private scheduleGapFill(dGen: number): void {
+    queueMicrotask(() => {
+      if (this.aborted || this.failed || dGen !== this.downloadGen || this.downloadActive) return;
+      if (this.acceptRanges !== true || !this.shouldFill()) return;
+      const gap = this.contiguousAvailableEnd(0);
+      if (gap >= this.downloadEofOffset) return;
+      this.downloadReachedEof = false;
+      void this.runDownload(++this.downloadGen, gap, true);
+    });
   }
 
   private delay(ms: number): Promise<void> {
@@ -1767,6 +1916,7 @@ export class TrackStream {
           this.overflowPart = undefined;
         }
         this.wakeDownload();
+        this.maybeResumeDownload(readPos);
 
         if (approxCalib && this.demuxer && this.format) {
           const probePackets = this.demuxer.push(slice);
@@ -1787,18 +1937,17 @@ export class TrackStream {
             if (approxCalib.attempts >= 5 || approxCalib.highByte - approxCalib.lowByte <= 4096) {
               nextByte = approxCalib.lowByte;
             } else {
-              const sampleSpan = Math.max(1, approxCalib.highSample - approxCalib.lowSample);
-              const ratio = Math.max(
-                0,
-                Math.min(1, (approxCalib.targetSample - approxCalib.lowSample) / sampleSpan),
-              );
-              const byteSpan = approxCalib.highByte - approxCalib.lowByte;
-              const est = approxCalib.lowByte + Math.floor(byteSpan * ratio * 0.92);
-              const minStep = Math.max(4096, Math.floor(byteSpan * 0.15));
-              nextByte = Math.max(
-                approxCalib.lowByte,
-                Math.min(approxCalib.highByte - minStep, est),
-              );
+              // Step back by the overshoot plus the usual lead at the average byte rate, so the
+              // next probe lands just before the target instead of far back (another probe).
+              const bytesPerSample =
+                (approxCalib.highByte - approxCalib.lowByte) /
+                Math.max(1, approxCalib.highSample - approxCalib.lowSample);
+              const backSamples =
+                firstSample -
+                approxCalib.targetSample +
+                this.format.sampleRate * FLAC_SEEK_LEAD_SECONDS;
+              const est = Math.floor(approxCalib.highByte - backSamples * bytesPerSample);
+              nextByte = Math.max(approxCalib.lowByte, Math.min(approxCalib.highByte - 4096, est));
             }
             repositionApproxProbe(nextByte, approxCalib.lowSample);
             continue;
@@ -2074,6 +2223,17 @@ export class TrackStream {
       numberOfChannels: fmt.channels,
       ...(fmt.description ? { description: fmt.description } : {}),
     };
+    if (fmt.webCodecsCodec === 'flac' && fmt.description) {
+      // WebKit reports FLAC as supported but fails every decode with the standard description
+      // until it is passed in AudioToolbox's 'dfLa' form; a one-time probe settles which works.
+      const form = await flacDescriptionForm();
+      if (this.aborted || gen !== this.streamGen) return;
+      const description =
+        form === 'dfla' ? flacDescriptionToDfla(fmt.description) : form && fmt.description;
+      if (!description) throw new UnsupportedStreamError('WebCodecs FLAC decoding unavailable');
+      config.description = description;
+      this.decoderConfigVerified = true;
+    }
     if (!this.decoderConfigVerified) {
       const support = await AudioDecoder.isConfigSupported(config);
       if (this.aborted || gen !== this.streamGen) return;

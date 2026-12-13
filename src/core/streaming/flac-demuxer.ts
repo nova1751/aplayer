@@ -1,5 +1,11 @@
 import type { AudioFormat, DemuxedPacket, SeekTarget, StreamDemuxer } from './types';
 
+/**
+ * Seconds before the target that an unindexed FLAC seek aims for. Calibration accepts landing
+ * up to a few seconds early (the gap is decoded and discarded), so one Range probe usually suffices.
+ */
+export const FLAC_SEEK_LEAD_SECONDS = 2;
+
 const CRC8_TABLE = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
   let crc = i;
@@ -251,7 +257,10 @@ export class FlacDemuxer implements StreamDemuxer {
     const totalLen = contentLength ?? this.contentLength;
     if (totalLen && fmt.duration && fmt.duration > 0) {
       const dataSize = Math.max(0, totalLen - fmt.dataOffset);
-      const byteOffset = fmt.dataOffset + Math.floor((clampedSec / fmt.duration) * dataSize);
+      // Aim slightly early: landing a little before the target only decodes a few extra
+      // seconds, while landing past it costs another Range probe to step back.
+      const aimSec = Math.max(0, clampedSec - FLAC_SEEK_LEAD_SECONDS);
+      const byteOffset = fmt.dataOffset + Math.floor((aimSec / fmt.duration) * dataSize);
       return {
         byteOffset,
         targetSample,

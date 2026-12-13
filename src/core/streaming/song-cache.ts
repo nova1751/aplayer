@@ -44,7 +44,8 @@ export interface CachePin {
   readonly key: string;
   /** Byte offset currently being decoded; intervals covering `[readPos, readPos + protectAhead)` are protected from eviction. */
   readPos: number;
-  readonly protectAhead: number;
+  /** Grows with the stream's forward buffer so buffered audio ahead of playback is never evicted. */
+  protectAhead: number;
 }
 
 export interface ActiveDownloadHandle {
@@ -62,17 +63,27 @@ export interface MetaUpdateResult {
   readonly stale: boolean;
 }
 
-const DEFAULT_CACHE_BYTES = 64 * 1024 * 1024;
+/** Devices reporting 4 GB or less (Chromium `deviceMemory`). */
 const LOW_MEMORY_CACHE_BYTES = 32 * 1024 * 1024;
+/** Phones and tablets that do not report their memory (e.g. iOS Safari). */
+const MOBILE_CACHE_BYTES = 64 * 1024 * 1024;
+/** Desktops with unreported or mid-range memory: holds two to three lossless tracks. */
+const DESKTOP_CACHE_BYTES = 128 * 1024 * 1024;
+/** Devices reporting 8 GB or more (the `deviceMemory` ceiling): holds several lossless tracks. */
+const HIGH_MEMORY_CACHE_BYTES = 256 * 1024 * 1024;
 /** Protect a small unread window ahead of each active decoder from LRU eviction. */
-const DEFAULT_PROTECT_AHEAD = 2 * 1024 * 1024;
+export const DEFAULT_PROTECT_AHEAD = 2 * 1024 * 1024;
 
 export function defaultSongCacheBudget(): number {
-  const mem =
-    typeof navigator !== 'undefined'
-      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-      : undefined;
-  return typeof mem === 'number' && mem <= 4 ? LOW_MEMORY_CACHE_BYTES : DEFAULT_CACHE_BYTES;
+  if (typeof navigator === 'undefined') return MOBILE_CACHE_BYTES;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  if (typeof mem === 'number') {
+    if (mem <= 4) return LOW_MEMORY_CACHE_BYTES;
+    return mem >= 8 ? HIGH_MEMORY_CACHE_BYTES : DESKTOP_CACHE_BYTES;
+  }
+  return /mobile|android|iphone|ipad/i.test(navigator.userAgent)
+    ? MOBILE_CACHE_BYTES
+    : DESKTOP_CACHE_BYTES;
 }
 
 export class SongCache {

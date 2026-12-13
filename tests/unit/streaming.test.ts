@@ -4,10 +4,15 @@ import vm from 'node:vm';
 import { detectContainer } from '../../src/core/streaming/sniff.ts';
 import { downmixToStereo } from '../../src/core/streaming/downmix.ts';
 import { FlacDemuxer, flacCrc8, flacCrc16 } from '../../src/core/streaming/flac-demuxer.ts';
+import {
+  flacDescriptionToDfla,
+  probeDescription,
+  probeFrame,
+} from '../../src/core/streaming/flac-description.ts';
 import { Mp3Demuxer } from '../../src/core/streaming/mp3-demuxer.ts';
 import { Mp4Demuxer } from '../../src/core/streaming/mp4-demuxer.ts';
 import { StreamingResampler } from '../../src/core/streaming/resampler.ts';
-import { SongCache } from '../../src/core/streaming/song-cache.ts';
+import { defaultSongCacheBudget, SongCache } from '../../src/core/streaming/song-cache.ts';
 import { decodePcmPacket, WavDemuxer } from '../../src/core/streaming/wav-demuxer.ts';
 import { STREAM_WORKLET_CODE } from '../../src/core/streaming/worklet-code.ts';
 
@@ -1095,4 +1100,73 @@ test('SongCache ignores a stalled download when deciding coverage and wakes wait
   cache.unregisterDownload(foreground);
   cache.unregisterDownload(preload);
   unsubscribe();
+});
+
+test('FLAC probe stream is valid and converts to the AudioToolbox dfLa cookie', () => {
+  const description = probeDescription();
+  const frame = probeFrame();
+  assert.equal(frame[5], flacCrc8(frame, 0, 5), 'frame header CRC-8');
+  assert.equal((frame[12] << 8) | frame[13], flacCrc16(frame, 0, 12), 'frame CRC-16');
+
+  // The demuxer only emits a frame once the next sync confirms its end, so append frame 1.
+  const second = frame.slice();
+  second[4] = 1;
+  second[5] = flacCrc8(second, 0, 5);
+  const crc = flacCrc16(second, 0, 12);
+  second[12] = crc >> 8;
+  second[13] = crc & 0xff;
+  const file = new Uint8Array(description.length + frame.length * 2);
+  file.set(description);
+  file.set(frame, description.length);
+  file.set(second, description.length + frame.length);
+  const demuxer = new FlacDemuxer(file.length);
+  const packets = demuxer.push(file);
+  assert.equal(packets[0]?.sampleOffset, 0);
+  assert.equal(packets[0]?.data.byteLength, frame.length);
+  assert.equal(demuxer.format?.sampleRate, 44100);
+  assert.equal(demuxer.format?.channels, 2);
+
+  const box = flacDescriptionToDfla(description);
+  assert.ok(box);
+  assert.deepEqual(
+    [...box.subarray(0, 16)],
+    [0, 0, 0, 50, 0x64, 0x66, 0x4c, 0x61, 0, 0, 0, 0, 0x80, 0, 0, 34],
+  );
+  assert.deepEqual([...box.subarray(16)], [...description.subarray(8)]);
+
+  // Later metadata blocks (e.g. a SEEKTABLE after STREAMINFO) are dropped from the cookie.
+  const withSeekTable = new Uint8Array(description.length + 4 + 18);
+  withSeekTable.set(description);
+  withSeekTable[4] = 0x00; // STREAMINFO is no longer the last block
+  withSeekTable.set([0x83, 0, 0, 18], description.length);
+  assert.deepEqual(flacDescriptionToDfla(withSeekTable), box);
+
+  assert.equal(flacDescriptionToDfla(box), null, 'a dfLa box is not a standard description');
+  assert.equal(flacDescriptionToDfla(description.subarray(0, 20)), null, 'truncated STREAMINFO');
+});
+
+test('default SongCache budget scales with reported device memory and form factor', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const withNavigator = (value: object, run: () => void) => {
+    Object.defineProperty(globalThis, 'navigator', { value, configurable: true });
+    try {
+      run();
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'navigator', original);
+    }
+  };
+  const MB = 1024 * 1024;
+  const desktop = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)';
+  const phone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148';
+  withNavigator({ userAgent: desktop, deviceMemory: 2 }, () =>
+    assert.equal(defaultSongCacheBudget(), 32 * MB),
+  );
+  withNavigator({ userAgent: desktop, deviceMemory: 8 }, () =>
+    assert.equal(defaultSongCacheBudget(), 256 * MB),
+  );
+  withNavigator({ userAgent: desktop, deviceMemory: 6 }, () =>
+    assert.equal(defaultSongCacheBudget(), 128 * MB),
+  );
+  withNavigator({ userAgent: desktop }, () => assert.equal(defaultSongCacheBudget(), 128 * MB));
+  withNavigator({ userAgent: phone }, () => assert.equal(defaultSongCacheBudget(), 64 * MB));
 });
