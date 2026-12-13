@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { detectContainer } from '../../src/core/streaming/sniff.ts';
+import {
+  ChunkDiskCache,
+  INITIAL_RANGE_BYTES,
+  RANGE_CHUNK_BYTES,
+  canonicalChunkFor,
+  isCanonicalChunk,
+  isStrongEtag,
+} from '../../src/core/streaming/chunk-disk-cache.ts';
 import { downmixToStereo } from '../../src/core/streaming/downmix.ts';
 import { FlacDemuxer, flacCrc8, flacCrc16 } from '../../src/core/streaming/flac-demuxer.ts';
 import {
@@ -1167,6 +1175,124 @@ test('default SongCache budget scales with reported device memory and form facto
   withNavigator({ userAgent: desktop, deviceMemory: 6 }, () =>
     assert.equal(defaultSongCacheBudget(), 128 * MB),
   );
-  withNavigator({ userAgent: desktop }, () => assert.equal(defaultSongCacheBudget(), 128 * MB));
+  withNavigator({ userAgent: desktop }, () => assert.equal(defaultSongCacheBudget(), 256 * MB));
   withNavigator({ userAgent: phone }, () => assert.equal(defaultSongCacheBudget(), 64 * MB));
+});
+
+test('SongCache getRanges merges adjacent intervals and nextCachedStart finds the next cached region', () => {
+  const cache = new SongCache(1024);
+  const key = 'https://example.com/hi-res.flac';
+  assert.deepEqual(cache.getRanges(key), []);
+  assert.equal(cache.nextCachedStart(key, 0), undefined);
+
+  cache.put(key, 0, new Uint8Array(100));
+  cache.put(key, 100, new Uint8Array(50));
+  cache.put(key, 300, new Uint8Array(100));
+  cache.put(key, 600, new Uint8Array(120));
+
+  assert.deepEqual(cache.getRanges(key), [
+    [0, 150],
+    [300, 400],
+    [600, 720],
+  ]);
+  assert.equal(cache.nextCachedStart(key, 0), 100);
+  assert.equal(cache.nextCachedStart(key, 150), 300);
+  assert.equal(cache.nextCachedStart(key, 300), 600);
+  assert.equal(cache.nextCachedStart(key, 400), 600);
+  assert.equal(cache.nextCachedStart(key, 600), undefined);
+  assert.deepEqual(cache.readExactRange(key, 50, 150), new Uint8Array(100));
+  assert.equal(cache.readExactRange(key, 50, 200), null);
+});
+
+test('ChunkDiskCache persists canonical chunks, enforces LRU & TTL, reloads index, and degrades gracefully', async () => {
+  const total = 10 * 1024 * 1024;
+  assert.deepEqual(canonicalChunkFor(0, total), [0, INITIAL_RANGE_BYTES]);
+  assert.deepEqual(canonicalChunkFor(INITIAL_RANGE_BYTES, total), [
+    INITIAL_RANGE_BYTES,
+    RANGE_CHUNK_BYTES,
+  ]);
+  assert.deepEqual(canonicalChunkFor(RANGE_CHUNK_BYTES + 123, total), [
+    RANGE_CHUNK_BYTES,
+    RANGE_CHUNK_BYTES * 2,
+  ]);
+  assert.deepEqual(canonicalChunkFor(RANGE_CHUNK_BYTES * 2, total), [RANGE_CHUNK_BYTES * 2, total]);
+  assert.equal(isCanonicalChunk(RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2, total), true);
+  assert.equal(isCanonicalChunk(RANGE_CHUNK_BYTES + 1, RANGE_CHUNK_BYTES * 2, total), false);
+  assert.equal(isStrongEtag('"abc-1"'), true);
+  assert.equal(isStrongEtag('W/"abc-1"'), false);
+  assert.equal(isStrongEtag(''), false);
+
+  // In-memory CacheStorage mock implementing the subset ChunkDiskCache uses.
+  const store = new Map<string, Response>();
+  const mockCache = {
+    async match(req: RequestInfo | URL) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      return store.get(key)?.clone();
+    },
+    async put(req: RequestInfo | URL, res: Response) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      store.set(key, res.clone());
+    },
+    async delete(req: RequestInfo | URL) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      return store.delete(key);
+    },
+    async keys() {
+      return [...store.keys()].map((url) => ({ url }) as Request);
+    },
+  } as unknown as Cache;
+  const storage = {
+    async open() {
+      return mockCache;
+    },
+  } as unknown as CacheStorage;
+
+  const etag = '"strong-1"';
+  const c0 = new Uint8Array(INITIAL_RANGE_BYTES).fill(0x11);
+  const c1 = new Uint8Array(INITIAL_RANGE_BYTES).fill(0x22);
+  const c2 = new Uint8Array(RANGE_CHUNK_BYTES).fill(0x33);
+
+  // Default minFileBytes (20 MiB) skips small files so MP3s do not churn disk or evict FLACs.
+  const defaultSized = new ChunkDiskCache({ maxBytes: 64 * 1024 * 1024, storage });
+  await defaultSized.put(etag, total, 0, INITIAL_RANGE_BYTES, c0);
+  assert.equal(await defaultSized.get(etag, total, 0, INITIAL_RANGE_BYTES), null);
+
+  // Budget of 6 MiB fits c0 (2 MiB) + c1 (2 MiB), then c2 (4 MiB) must evict LRU c0.
+  const disk = new ChunkDiskCache({ maxBytes: 6 * 1024 * 1024, minFileBytes: 0, storage });
+  await disk.put(etag, total, 0, INITIAL_RANGE_BYTES, c0);
+  await disk.put(etag, total, INITIAL_RANGE_BYTES, RANGE_CHUNK_BYTES, c1);
+  // Touch c1 so c0 is strictly older.
+  const got1 = await disk.get(etag, total, INITIAL_RANGE_BYTES, RANGE_CHUNK_BYTES);
+  assert.equal(got1?.byteLength, INITIAL_RANGE_BYTES);
+  assert.equal(got1?.[0], 0x22);
+
+  await disk.put(etag, total, RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2, c2);
+  assert.equal(await disk.get(etag, total, 0, INITIAL_RANGE_BYTES), null, 'LRU c0 evicted');
+  assert.equal(
+    (await disk.get(etag, total, RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2))?.[0],
+    0x33,
+    'c2 present',
+  );
+  // Weak ETag is never persisted or read.
+  await disk.put('W/"weak"', total, 0, INITIAL_RANGE_BYTES, c0);
+  assert.equal(await disk.get('W/"weak"', total, 0, INITIAL_RANGE_BYTES), null);
+  await disk.flushIndex();
+
+  // A new instance reloads the persisted index and reads c2 cleanly.
+  const reloaded = new ChunkDiskCache({ maxBytes: 6 * 1024 * 1024, minFileBytes: 0, storage });
+  assert.equal(
+    (await reloaded.get(etag, total, RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2))?.[0],
+    0x33,
+  );
+
+  // Unavailable/blocked CacheStorage degrades silently to a no-op.
+  const failing = new ChunkDiskCache({
+    storage: {
+      async open() {
+        throw new Error('SecurityError');
+      },
+    } as unknown as CacheStorage,
+  });
+  await failing.put(etag, total, 0, INITIAL_RANGE_BYTES, c0);
+  assert.equal(await failing.get(etag, total, 0, INITIAL_RANGE_BYTES), null);
 });

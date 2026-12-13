@@ -167,11 +167,13 @@ class APlayer {
   private initAudio() {
     this.nativeAudio.preload = this.options.preload;
     if (this.options.gapless && window.AudioContext) {
+      const gapless = typeof this.options.gapless === 'object' ? this.options.gapless : undefined;
       this.albumAudio = new AlbumAudio(
         () => this.nextAlbumUrl(),
         this.events.audioEvents,
-        typeof this.options.gapless === 'object' ? this.options.gapless.sampleRate : undefined,
+        gapless?.sampleRate,
         this.options.mediaSession,
+        gapless?.diskCache,
       );
     }
     for (const media of this.albumAudio
@@ -238,17 +240,24 @@ class APlayer {
       syncProgressUI();
     });
 
-    // show audio loaded bar: to inform interested parties of progress downloading the media
+    // show audio loaded bar: render every buffered TimeRanges segment so sparse Range seeks
+    // immediately show cached regions instead of staying stuck on the prefix from 0.
     const syncLoadedBar = () => {
       const buffered = this.audio.buffered;
-      // Single-bar UI starts at 0: only report the first contiguous range starting at 0
-      // (allow small container lead-in tolerance up to 0.5 s) so holes are never painted over.
-      const end =
-        buffered.length > 0 && (buffered.start ? buffered.start(0) : 0) <= 0.5
-          ? buffered.end(0)
-          : 0;
-      const percentage = this.duration > 0 ? end / this.duration : 0;
-      this.bar.set('loaded', percentage, 'width');
+      const duration = this.duration;
+      if (!buffered || buffered.length === 0 || !(duration > 0)) {
+        this.bar.setLoadedRanges([]);
+        return;
+      }
+      const ranges: Array<readonly [number, number]> = [];
+      for (let i = 0; i < buffered.length; i++) {
+        const start = buffered.start ? buffered.start(i) : 0;
+        const end = buffered.end(i);
+        // Allow small container lead-in tolerance up to 0.5 s on the first segment so it sits flush at 0.
+        const s = i === 0 && start <= 0.5 ? 0 : start;
+        if (end > s) ranges.push([s / duration, end / duration]);
+      }
+      this.bar.setLoadedRanges(ranges);
     };
     this.on('progress', syncLoadedBar);
     this.on('emptied', syncLoadedBar);

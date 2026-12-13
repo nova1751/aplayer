@@ -385,7 +385,7 @@ $aplayer-height-lrc: $aplayer-height + $lrc-height - 6;
                         bottom: 0;
                         background: #aaa;
                         height: 2px;
-                        transition: all 0.5s ease;
+                        transition: width 0.3s ease;
                     }
 
                     .aplayer-played {

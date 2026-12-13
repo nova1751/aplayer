@@ -47,6 +47,21 @@ export interface Track {
   pic?: string;
 }
 
+export interface DiskCacheOptions {
+  /** Maximum total bytes stored across all cached audio chunks in Cache API (default: 512 MiB desktop / 256 MiB mobile). */
+  maxBytes?: number;
+  /** Minimum file size in bytes eligible for persistent disk caching (default: 20 MiB). Smaller files stay RAM-only. */
+  minFileBytes?: number;
+  /** Time-to-live in milliseconds before unused chunks expire (default: 14 days). */
+  ttlMs?: number;
+}
+
+export interface GaplessOptions {
+  sampleRate?: number;
+  /** Persistent Cache API chunk cache for large/repeated audio (default: true; set false to disable). */
+  diskCache?: boolean | DiskCacheOptions;
+}
+
 export interface Options {
   container?: HTMLElement;
   /** Legacy option aliases supported since APlayer 1.x. */
@@ -58,7 +73,7 @@ export interface Options {
   listmaxheight?: string;
   audio?: Track | readonly Track[];
   mediaSession?: boolean;
-  gapless?: boolean | { sampleRate: number };
+  gapless?: boolean | GaplessOptions;
   preload?: 'auto' | 'metadata' | 'none';
   autoplay?: boolean;
   /** Start playback automatically when skipping tracks while paused (Apple Music / NetEase style). */

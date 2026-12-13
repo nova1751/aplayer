@@ -572,40 +572,52 @@ for (const server of [
     const album = await testAlbum(page, [rate * 2, rate * 2]);
     await page.evaluate(({ advertise, honor }) => {
       const ranges: string[] = [];
+      let calls = 0;
       const original = window.fetch;
       window.fetch = async (input, init) => {
         if (!String(input).endsWith('track-0.wav')) return original(input, init);
         const range = new Headers(init?.headers).get('range');
         const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
+        const call = calls++;
+        if (call === 0) {
+          // Half a second of audio, then the connection drops (honoring initial Range if supported).
+          const headers: Record<string, string> = {
+            'Content-Type': 'audio/wav',
+          };
+          if (advertise) headers['Accept-Ranges'] = 'bytes';
+          const status = honor && range ? 206 : 200;
+          if (status === 206) {
+            headers['Content-Range'] = `bytes 0-${bytes.length - 1}/${bytes.length}`;
+          } else {
+            headers['Content-Length'] = String(bytes.length);
+          }
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes.subarray(0, 44 + 44100));
+                setTimeout(() => controller.error(new TypeError('network error')), 300);
+              },
+            }),
+            { status, headers },
+          );
+        }
         if (range) {
           ranges.push(range);
-          const start = Number(/bytes=(\d+)-/.exec(range)![1]);
+          const match = /bytes=(\d+)-(\d*)/.exec(range)!;
+          const start = Number(match[1]);
+          const end = match[2] ? Math.min(bytes.length - 1, Number(match[2])) : bytes.length - 1;
           if (honor) {
-            return new Response(bytes.subarray(start), {
+            return new Response(bytes.subarray(start, end + 1), {
               status: 206,
               headers: {
                 'Content-Type': 'audio/wav',
-                'Content-Range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+                'Content-Range': `bytes ${start}-${end}/${bytes.length}`,
               },
             });
           }
           return new Response(bytes, { headers: { 'Content-Type': 'audio/wav' } });
         }
-        // Half a second of audio, then the connection drops.
-        const headers: Record<string, string> = {
-          'Content-Type': 'audio/wav',
-          'Content-Length': String(bytes.length),
-        };
-        if (advertise) headers['Accept-Ranges'] = 'bytes';
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(bytes.subarray(0, 44 + 44100));
-              setTimeout(() => controller.error(new TypeError('network error')), 300);
-            },
-          }),
-          { headers },
-        );
+        return new Response(bytes, { headers: { 'Content-Type': 'audio/wav' } });
       };
       const times: number[] = [];
       window.player.on('playing', () => times.length || times.push(performance.now()));
@@ -618,8 +630,12 @@ for (const server of [
       const { ranges, times } = window;
       return { ranges, played: (times.at(-1)! - times[0]!) / 1000 };
     });
-    // An unknown server is probed with Range too; one that ignores it is read past the gap.
-    expect(ranges).toEqual([`bytes=${44 + 44100}-`]);
+    if (server.honor) {
+      expect(ranges).toEqual([`bytes=${44 + 44100}-${44 + rate * 2 * 2 - 1}`]);
+    } else {
+      // A server that returned 200 to the initial bounded Range is already known to ignore ranges.
+      expect(ranges).toEqual([]);
+    }
     // The whole two-second track played; before, it ended where the connection dropped.
     expect(played).toBeGreaterThan(1.8);
   });
@@ -707,8 +723,9 @@ test('a seek whose stream fails before filling the start buffer hands off native
     window.fetch = async (input, init) => {
       if (!String(input).endsWith('/native-fallback.wav')) return original(input, init);
       const range = new Headers(init?.headers).get('range');
-      if (!range) {
-        // Deliver only the leading 0.5 s on the initial GET so seek(1.0) hits an uncached Range fetch.
+      const start = range ? Number(/bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0;
+      if (!range || start === 0) {
+        // Deliver only the leading 0.5 s on the initial request so seek(1.0) hits an uncached Range fetch.
         const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
         const head = 44 + Math.floor(0.5 * 88200);
         return new Response(
@@ -718,17 +735,19 @@ test('a seek whose stream fails before filling the start buffer hands off native
             },
           }),
           {
+            status: range ? 206 : 200,
             headers: {
               'Content-Type': 'audio/wav',
               'Accept-Ranges': 'bytes',
-              'Content-Length': String(bytes.length),
+              ...(range
+                ? { 'Content-Range': `bytes 0-${bytes.length - 1}/${bytes.length}` }
+                : { 'Content-Length': String(bytes.length) }),
             },
           },
         );
       }
       if (rangeCalls++ > 0) throw new TypeError('offline');
       const bytes = new Uint8Array(await (await original(input)).arrayBuffer());
-      const start = Number(/bytes=(\d+)-/.exec(range)![1]);
       // Deliver only 0.1 s (< 0.25 s START_BUFFER_SECONDS) and drop the stream.
       const slice = bytes.subarray(start, Math.min(bytes.length, start + Math.floor(0.1 * 88200)));
       return new Response(
@@ -1286,7 +1305,12 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
         if (!url.includes('/fill-cache/track.wav')) return origFetch(input, init);
         const range = new Headers(init?.headers).get('Range');
         requests.push(range ?? 'full');
-        const start = range ? Number(/^bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0;
+        const match = range ? /^bytes=(\d+)-(\d*)/.exec(range) : null;
+        const start = match ? Number(match[1]) : 0;
+        const rangeEnd = match?.[2]
+          ? Math.min(file.byteLength - 1, Number(match[2]))
+          : file.byteLength - 1;
+        const limit = rangeEnd + 1;
         const signal = init?.signal;
         let offset = start;
         const stream = new ReadableStream<Uint8Array>({
@@ -1296,11 +1320,11 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
               controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
               return;
             }
-            if (offset >= file.byteLength) {
+            if (offset >= limit) {
               controller.close();
               return;
             }
-            const end = Math.min(file.byteLength, offset + 64 * 1024);
+            const end = Math.min(limit, offset + 64 * 1024);
             controller.enqueue(file.slice(offset, end));
             offset = end;
           },
@@ -1308,10 +1332,9 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
         const headers: Record<string, string> = {
           'content-type': 'audio/wav',
           'accept-ranges': 'bytes',
-          'content-length': String(file.byteLength - start),
+          'content-length': String(limit - start),
         };
-        if (range)
-          headers['content-range'] = `bytes ${start}-${file.byteLength - 1}/${file.byteLength}`;
+        if (range) headers['content-range'] = `bytes ${start}-${rangeEnd}/${file.byteLength}`;
         return new Response(stream, { status: range ? 206 : 200, headers });
       };
       const url = '/aplayer.mjs';
@@ -1336,6 +1359,14 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
   await page.waitForFunction(() => (window as unknown as Win).player.audio.currentTime > 0.3);
   // Jump far past the cached prefix: filling must cover the skipped middle too.
   await page.evaluate(() => (window as unknown as Win).player.seek(90));
+  // Before the gap closes, the progress bar must already show the second buffered segment.
+  await page.waitForFunction(
+    () => document.querySelectorAll('#player .aplayer-loaded').length >= 2,
+    null,
+    {
+      timeout: 5000,
+    },
+  );
   await page.waitForFunction(
     (duration) => {
       const { buffered } = (window as unknown as Win).player.audio;
@@ -1344,11 +1375,17 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
     seconds,
     { timeout: 15000 },
   );
+  // Once the gap fills, the bar collapses cleanly back to a single 100% range.
+  await expect(page.locator('#player .aplayer-loaded')).toHaveCount(1);
   const afterFill = await requests();
   expect(
     afterFill.length,
     `a forward seek and its gap need separate requests: ${afterFill}`,
   ).toBeGreaterThan(1);
+  expect(
+    afterFill.every((r) => /^bytes=\d+-\d+$/.test(r)),
+    `all requests use bounded closed byte ranges: ${afterFill}`,
+  ).toBe(true);
   expect(new Set(afterFill).size, `no byte range is fetched twice: ${afterFill}`).toBe(
     afterFill.length,
   );
@@ -1359,15 +1396,15 @@ test('a seek commits the listener: the whole file caches once, gaps included, an
   expect(await requests()).toEqual(afterFill);
 });
 
-test('a committed listener buffers about 30 s ahead of a file too large to cache whole', async ({
+test('active playback buffers about 30 s ahead of a file too large to cache whole and renders sparse segments', async ({
   page,
 }) => {
-  // Hi-res bitrate (96 kHz, 24-bit stereo): the pre-commit 2 MiB window covers only ~3.6 s.
-  const seconds = 120;
+  // Hi-res bitrate (96 kHz, 24-bit stereo): 180 s is ~104 MB (> 96 MiB = 75% of 128 MiB cache).
+  const seconds = 180;
   const sampleRate = 96000;
   const bytesPerSecond = sampleRate * 6;
 
-  // 6 GB devices get a 128 MiB cache, so this 69 MB file is too large to download whole.
+  // 6 GB devices get a 128 MiB cache (96 MiB fill cap), so this 104 MB file buffers 30 s ahead.
   await page.addInitScript(() => {
     Object.defineProperty(Navigator.prototype, 'deviceMemory', {
       configurable: true,
@@ -1377,7 +1414,7 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
   await page.goto('/');
   await page.evaluate(
     async ({ frames, sampleRate }) => {
-      // Built in the page: a 69 MB array is too large to pass through evaluate().
+      // Built in the page: a 104 MB array is too large to pass through evaluate().
       const file = new Uint8Array(44 + frames * 6);
       const view = new DataView(file.buffer);
       const ascii = (at: number, text: string) => {
@@ -1396,13 +1433,21 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
       ascii(36, 'data');
       view.setUint32(40, frames * 6, true);
       file.fill(0x10, 44);
+      const rangeRequests: string[] = [];
+      let bytesServed = 0;
       const origFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
         const url =
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (!url.includes('/forward-buffer/track.wav')) return origFetch(input, init);
         const range = new Headers(init?.headers).get('Range');
-        const start = range ? Number(/^bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0;
+        rangeRequests.push(range ?? 'full');
+        const match = range ? /^bytes=(\d+)-(\d*)/.exec(range) : null;
+        const start = match ? Number(match[1]) : 0;
+        const rangeEnd = match?.[2]
+          ? Math.min(file.byteLength - 1, Number(match[2]))
+          : file.byteLength - 1;
+        const limit = rangeEnd + 1;
         const signal = init?.signal;
         let offset = start;
         const stream = new ReadableStream<Uint8Array>({
@@ -1412,11 +1457,12 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
               controller.error(signal.reason ?? new DOMException('Aborted', 'AbortError'));
               return;
             }
-            if (offset >= file.byteLength) {
+            if (offset >= limit) {
               controller.close();
               return;
             }
-            const end = Math.min(file.byteLength, offset + 64 * 1024);
+            const end = Math.min(limit, offset + 64 * 1024);
+            bytesServed += end - offset;
             controller.enqueue(file.slice(offset, end));
             offset = end;
           },
@@ -1424,10 +1470,9 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
         const headers: Record<string, string> = {
           'content-type': 'audio/wav',
           'accept-ranges': 'bytes',
-          'content-length': String(file.byteLength - start),
+          'content-length': String(limit - start),
         };
-        if (range)
-          headers['content-range'] = `bytes ${start}-${file.byteLength - 1}/${file.byteLength}`;
+        if (range) headers['content-range'] = `bytes ${start}-${rangeEnd}/${file.byteLength}`;
         return new Response(stream, { status: range ? 206 : 200, headers });
       };
       const url = '/aplayer.mjs';
@@ -1438,7 +1483,10 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
         preload: 'none',
         audio: [{ name: 'Forward', url: '/forward-buffer/track.wav' }],
       });
-      Object.assign(window, { player });
+      Object.assign(window, {
+        player,
+        getForwardStats: () => ({ rangeRequests: [...rangeRequests], bytesServed }),
+      });
     },
     { frames: sampleRate * seconds, sampleRate },
   );
@@ -1463,17 +1511,188 @@ test('a committed listener buffers about 30 s ahead of a file too large to cache
 
   await page.locator('#player .aplayer-button').click();
   await page.waitForFunction(() => (window as unknown as Win).player.audio.currentTime > 0.3);
-  await page.waitForTimeout(1000);
-  expect(await cachedAhead(), 'before committing, only a short window is cached').toBeLessThan(15);
-
-  // The seek commits the listener; buffering then runs about 30 s past the decoder.
-  await page.evaluate(() => (window as unknown as Win).player.seek(10));
   await expect.poll(cachedAhead, { timeout: 10000 }).toBeGreaterThan(28);
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(800);
   expect(
     await cachedAhead(),
     'the forward buffer is bounded instead of fetching the whole file',
-  ).toBeLessThan(45);
+  ).toBeLessThan(48);
+
+  // Seeking past the initial 30 s buffer fetches ~30 s at the new spot and shows both segments.
+  await page.evaluate(() => (window as unknown as Win).player.seek(100));
+  await expect.poll(cachedAhead, { timeout: 10000 }).toBeGreaterThan(28);
+  await page.waitForTimeout(800);
+  expect(await cachedAhead(), 'the forward buffer after seek stays bounded').toBeLessThan(48);
+  const loadedSegments = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>('#player .aplayer-loaded')].map((el) => ({
+      left: Number.parseFloat(el.style.left || '0'),
+      width: Number.parseFloat(el.style.width || '0'),
+    })),
+  );
+  expect(loadedSegments.length).toBe(2);
+  expect(loadedSegments[0].left).toBe(0);
+  expect(loadedSegments[1].left).toBeGreaterThan(50);
+  expect(loadedSegments[1].width).toBeGreaterThan(15);
+  // All wire requests used closed aligned ranges and never over-fetched the 104 MB file.
+  const stats = await page.evaluate(() =>
+    (
+      window as unknown as {
+        getForwardStats: () => { rangeRequests: string[]; bytesServed: number };
+      }
+    ).getForwardStats(),
+  );
+  expect(stats.rangeRequests.every((r) => /^bytes=\d+-\d+$/.test(r))).toBe(true);
+  expect(stats.bytesServed).toBeLessThan(56 * 1024 * 1024);
+});
+
+test('Cache API disk cache reuses chunks across fresh players / reloads and new signed URLs, and invalidates on ETag change', async ({
+  page,
+  browserName,
+}) => {
+  const seconds = 60;
+  let initialized = false;
+  const mountAndPlay = async (
+    token: string,
+    etag: string,
+    options: { minFileBytes: number; commitSeek?: boolean },
+  ) => {
+    // Playwright's ephemeral WebKit context clears Cache API on full navigation (like Private
+    // Browsing), so on WebKit we destroy the player and mount a fresh one with a brand-new
+    // SongCache and ChunkDiskCache on the same document; Chromium/Firefox do a full page reload.
+    if (!initialized || browserName !== 'webkit') {
+      await page.goto('/');
+      initialized = true;
+    } else {
+      await page.evaluate(() => {
+        (window as unknown as { player?: { destroy: () => void } }).player?.destroy();
+        const host = document.querySelector<HTMLElement>('#player');
+        if (host) host.innerHTML = '';
+      });
+    }
+    await page.evaluate(
+      async ({ frames, sampleRate, token, etag, minFileBytes }) => {
+        const file = new Uint8Array(44 + frames * 2);
+        const view = new DataView(file.buffer);
+        const ascii = (at: number, text: string) => {
+          for (let i = 0; i < text.length; i++) file[at + i] = text.charCodeAt(i);
+        };
+        ascii(0, 'RIFF');
+        view.setUint32(4, file.byteLength - 8, true);
+        ascii(8, 'WAVEfmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        ascii(36, 'data');
+        view.setUint32(40, frames * 2, true);
+        file.fill(0x10, 44);
+        const requests: string[] = [];
+        const origFetch =
+          (window as unknown as { __diskOrigFetch?: typeof window.fetch }).__diskOrigFetch ??
+          window.fetch.bind(window);
+        (window as unknown as { __diskOrigFetch?: typeof window.fetch }).__diskOrigFetch =
+          origFetch;
+        window.fetch = async (input, init) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (!url.includes('/disk-cache/track.wav')) return origFetch(input, init);
+          const range = new Headers(init?.headers).get('Range');
+          requests.push(range ?? 'full');
+          const match = range ? /^bytes=(\d+)-(\d*)/.exec(range) : null;
+          const start = match ? Number(match[1]) : 0;
+          const rangeEnd = match?.[2]
+            ? Math.min(file.byteLength - 1, Number(match[2]))
+            : file.byteLength - 1;
+          const slice = file.subarray(start, rangeEnd + 1);
+          const headers: Record<string, string> = {
+            'content-type': 'audio/wav',
+            'accept-ranges': 'bytes',
+            'content-length': String(slice.byteLength),
+            etag,
+          };
+          if (range) headers['content-range'] = `bytes ${start}-${rangeEnd}/${file.byteLength}`;
+          return new Response(slice, { status: range ? 206 : 200, headers });
+        };
+        const url = '/aplayer.mjs';
+        const { default: APlayer } = await import(url);
+        const player = new APlayer({
+          container: document.querySelector<HTMLElement>('#player')!,
+          // Pass an explicit options object so each mount builds a fresh ChunkDiskCache and
+          // genuinely reloads persisted chunks from window.caches rather than memory.
+          gapless: { sampleRate, diskCache: { minFileBytes } },
+          preload: 'none',
+          audio: [{ name: 'Disk', url: `/disk-cache/track.wav?token=${token}` }],
+        });
+        Object.assign(window, { player, diskRequests: requests });
+      },
+      { frames: rate * seconds, sampleRate: rate, token, etag, minFileBytes: options.minFileBytes },
+    );
+    await page.locator('#player .aplayer-button').click();
+    await page.waitForFunction(
+      (duration) => {
+        const { buffered } = (window as unknown as { player: { audio: HTMLMediaElement } }).player
+          .audio;
+        return (
+          buffered.length === 1 && buffered.start(0) === 0 && buffered.end(0) >= duration - 0.1
+        );
+      },
+      seconds,
+      { timeout: 15000 },
+    );
+    if (options.commitSeek) {
+      // Seeking commits L2 disk persistence and backfills all cached canonical chunks.
+      await page.evaluate(() =>
+        (window as unknown as { player: { seek: (t: number) => void } }).player.seek(20),
+      );
+    }
+    // Wait for pending chunk writes to complete before reloading/remounting.
+    const entryCount = await page.evaluate(async () => {
+      const p = (
+        window as unknown as {
+          player: {
+            albumAudio?: { diskCache?: { flush: () => Promise<void>; entryCount: number } };
+          };
+        }
+      ).player;
+      await p.albumAudio?.diskCache?.flush();
+      return p.albumAudio?.diskCache?.entryCount ?? 0;
+    });
+    const requests = await page.evaluate(() => [
+      ...(window as unknown as { diskRequests: string[] }).diskRequests,
+    ]);
+    return { requests, entryCount };
+  };
+
+  // Pass 0: a brief play (< 10 s, no seek) leaves 0 chunks on disk (prevents accidental-click churn).
+  const briefRun = await mountAndPlay('sig-0', '"disk-etag-v1"', {
+    minFileBytes: 4 * 1024 * 1024,
+    commitSeek: false,
+  });
+  expect(briefRun.entryCount).toBe(0);
+
+  // Pass 1: once engaged (seek / >10 s), all chunks persist to Cache API (~5.3 MB -> 3 chunks).
+  const firstRun = await mountAndPlay('sig-1', '"disk-etag-v1"', {
+    minFileBytes: 4 * 1024 * 1024,
+    commitSeek: true,
+  });
+  expect(firstRun.requests.length).toBeGreaterThanOrEqual(3);
+  expect(firstRun.entryCount).toBeGreaterThanOrEqual(3);
+
+  // Pass 2: after reload/remount with a brand-new signed URL but identical ETag,
+  // only chunk 0 hits the network to verify version; remaining chunks load from Cache API immediately.
+  const secondRun = await mountAndPlay('sig-2', '"disk-etag-v1"', {
+    minFileBytes: 4 * 1024 * 1024,
+  });
+  expect(secondRun.requests).toEqual(['bytes=0-2097151']);
+
+  // Pass 3: when the server's ETag changes, stale disk chunks are ignored and re-fetched.
+  const updatedRun = await mountAndPlay('sig-3', '"disk-etag-v2"', {
+    minFileBytes: 4 * 1024 * 1024,
+  });
+  expect(updatedRun.requests.length).toBeGreaterThanOrEqual(3);
 });
 
 test('AudioWorklet processorerror recovers cleanly to native playback from confirmed position', async ({
@@ -1675,9 +1894,9 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (url.includes('/slow-range/track-1.wav')) {
           const range = new Headers(init?.headers).get('Range');
-          if (range) {
-            const match = /bytes=(\d+)-/.exec(range);
-            const start = match ? Number(match[1]) : 0;
+          const match = range ? /bytes=(\d+)-(\d*)/.exec(range) : null;
+          const start = match ? Number(match[1]) : 0;
+          if (range && start > 0) {
             rangeStarts.push(start);
             // Exceed STARTUP_STALL_MS (4000ms) while staying within STREAM_STALL_MS (12000ms),
             // honoring AbortSignal so a premature 4s timeout fails this test reliably.
@@ -1697,13 +1916,16 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
               }, 4300);
               signal?.addEventListener('abort', onAbort, { once: true });
             });
-            const slice = full.subarray(start);
+            const end = match?.[2]
+              ? Math.min(full.byteLength - 1, Number(match[2]))
+              : full.byteLength - 1;
+            const slice = full.subarray(start, end + 1);
             return new Response(slice, {
               status: 206,
               headers: {
                 'content-type': 'audio/wav',
                 'accept-ranges': 'bytes',
-                'content-range': `bytes ${start}-${full.byteLength - 1}/${full.byteLength}`,
+                'content-range': `bytes ${start}-${end}/${full.byteLength}`,
                 'content-length': String(slice.byteLength),
               },
             });
@@ -1715,11 +1937,13 @@ test('slow mid-track Range seek past 4s startup budget stays in worklet and hand
             },
           });
           return new Response(stream, {
-            status: 200,
+            status: range ? 206 : 200,
             headers: {
               'content-type': 'audio/wav',
               'accept-ranges': 'bytes',
-              'content-length': String(full.byteLength),
+              ...(range
+                ? { 'content-range': `bytes 0-${full.byteLength - 1}/${full.byteLength}` }
+                : { 'content-length': String(full.byteLength) }),
             },
           });
         }

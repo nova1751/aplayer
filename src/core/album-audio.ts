@@ -1,4 +1,5 @@
-import type { MediaClock } from '../types';
+import type { DiskCacheOptions, MediaClock } from '../types';
+import { type ChunkDiskCache, resolveDiskCache } from './streaming/chunk-disk-cache';
 import type { StreamingResampler } from './streaming/resampler';
 import { SongCache } from './streaming/song-cache';
 import {
@@ -159,6 +160,8 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   private readonly nativeOnlyUrls = new Set<string>();
   /** Shared bounded sparse byte cache reused across seeks, loop:'one', and recent tracks. */
   private readonly songCache = new SongCache();
+  /** Optional persistent Cache API chunk cache (enabled by default; opt-out via `gapless.diskCache: false`). */
+  private readonly diskCache?: ChunkDiskCache;
   /** Bounded URL -> duration cache so returning to an already-loaded track never flashes indeterminate duration. */
   private readonly knownDurations = new Map<string, number>();
 
@@ -167,8 +170,10 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     private mediaEvents: readonly string[],
     private sampleRate?: number,
     private systemControls = false,
+    diskCacheOption?: boolean | DiskCacheOptions,
   ) {
     super();
+    this.diskCache = resolveDiskCache(diskCacheOption);
   }
 
   private emit(name: string) {
@@ -338,12 +343,30 @@ export class AlbumAudio extends EventTarget implements MediaClock {
   get buffered() {
     if (this.native) return this.native.buffered;
     const t = this.current;
-    const end = t
-      ? t.duration > 0
-        ? Math.min(t.duration, t.bufferedSeconds)
-        : t.bufferedSeconds
-      : 0;
-    return { length: end > 0 ? 1 : 0, start: () => 0, end: () => end };
+    const raw =
+      t?.stream?.bufferedRanges ??
+      (t && t.bufferedSeconds > 0 ? [[0, t.bufferedSeconds] as const] : []);
+    const ranges: Array<readonly [number, number]> = [];
+    for (const [start, end] of raw) {
+      const s = Math.max(0, t && t.duration > 0 ? Math.min(t.duration, start) : start);
+      const e = Math.max(s, t && t.duration > 0 ? Math.min(t.duration, end) : end);
+      if (e > s) ranges.push([s, e]);
+    }
+    return {
+      length: ranges.length,
+      start: (index = 0) => {
+        if (index < 0 || index >= ranges.length) {
+          throw new DOMException('Index out of range', 'IndexSizeError');
+        }
+        return ranges[index][0];
+      },
+      end: (index = 0) => {
+        if (index < 0 || index >= ranges.length) {
+          throw new DOMException('Index out of range', 'IndexSizeError');
+        }
+        return ranges[index][1];
+      },
+    };
   }
 
   private trackPosition(t: StreamTrack): number {
@@ -1215,6 +1238,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
           this.makeActiveCallbacks(t),
           true,
           this.songCache,
+          this.diskCache,
         );
         t.stream.start();
       } else {
@@ -1585,6 +1609,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       this.makePreloadCallbacks(next),
       false,
       this.songCache,
+      this.diskCache,
     );
     next.stream = stream;
     stream.start();

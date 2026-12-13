@@ -1,3 +1,10 @@
+import {
+  type ChunkDiskCache,
+  INITIAL_RANGE_BYTES,
+  MIN_RANGE_CHUNK_BYTES,
+  RANGE_CHUNK_BYTES,
+  canonicalChunkFor,
+} from './chunk-disk-cache';
 import { type ContainerKind, createDemuxer, detectContainer } from './demuxer';
 import { downmixToStereo } from './downmix';
 import { FLAC_SEEK_LEAD_SECONDS } from './flac-demuxer';
@@ -71,14 +78,13 @@ const DECODE_STALL_MS = 5000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
 const HIGH_WATER_SECONDS = 6;
 const LOW_WATER_SECONDS = 2.5;
+/** Largest share of the cache budget one file may occupy when downloading to the end (192 MiB on 256 MiB desktop, 48 MiB on 64 MiB mobile). */
+const FILL_CACHE_SHARE = 0.75;
 /**
- * Seconds of playback after which the listener is treated as committed to the track, and a file
- * that fits the cache downloads to the end so later seeks hit RAM. Before that (and on Save-Data
- * or 2G connections) only a short window ahead is fetched, so skipping a track wastes little.
+ * Seconds of active playback before large-file chunks are persisted to L2 Cache API.
+ * Keeps accidental clicks / quick skips from writing to disk while L1 RAM still fills immediately.
  */
-const FILL_AFTER_SECONDS = 15;
-/** Largest share of the cache budget one file may occupy when downloading to the end. */
-const FILL_CACHE_SHARE = 0.5;
+const DISK_PERSIST_AFTER_SECONDS = 10;
 
 /** The user asked to save data, or the connection is too slow to fetch whole tracks ahead. */
 function prefersReducedData(): boolean {
@@ -93,14 +99,14 @@ function prefersReducedData(): boolean {
     connection?.effectiveType === '2g'
   );
 }
-/** Upper bound on unread raw bytes buffered ahead of the decoder before the listener commits. */
+/** Upper bound on unread raw bytes buffered ahead of the decoder under Save-Data / 2G or before format is known. */
 const MAX_UNCACHED_AHEAD_BYTES = 2 * 1024 * 1024;
 /**
- * Audio buffered ahead of the decoder once the listener commits to a file too large to cache
- * whole (the hls.js default), so network hiccups do not stall playback.
+ * Audio buffered ahead of the decoder for a file too large to cache whole (the hls.js default),
+ * so network hiccups do not stall playback.
  */
 const FORWARD_BUFFER_SECONDS = 30;
-/** Largest share of the cache budget the committed forward buffer may occupy. */
+/** Largest share of the cache budget the forward buffer may occupy. */
 const FORWARD_BUFFER_CACHE_SHARE = 0.25;
 /** Minimum buffered seconds ahead of a seek target before using the short cached-seek cushion. */
 const CACHED_SEEK_MIN_AHEAD_SECONDS = 1.5;
@@ -138,6 +144,8 @@ interface DownloadState {
   transportError?: unknown;
   /** Set when the connection stopped because the following bytes are already cached. */
   skippedCached?: boolean;
+  /** Set when a bounded Range chunk finished cleanly before EOF. */
+  chunkCompleted?: boolean;
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -202,8 +210,6 @@ export class TrackStream {
   private mode: 'active' | 'preload';
   private readonly foreground: boolean;
   private pausedByUser = false;
-  /** Set once the listener seeks or plays past {@link FILL_AFTER_SECONDS}; see {@link shouldFill}. */
-  private listenIntent = false;
   private aborted = false;
   private finished = false;
   private failed = false;
@@ -238,8 +244,14 @@ export class TrackStream {
    */
   private acceptRanges?: boolean;
   private readonly cache: SongCache;
+  private readonly diskCache?: ChunkDiskCache;
   private readonly cacheKey: string;
   private cacheVersion = 0;
+  private etag?: string;
+  /** True once at least one server response in this session confirmed ETag & length for disk-cache lookup. */
+  private networkValidated = false;
+  /** True once the listener has actively played past {@link DISK_PERSIST_AFTER_SECONDS} or seeked. */
+  private diskPersistCommitted = false;
   private cachePin?: CachePin;
   private cacheUnsubscribe?: () => void;
   private downloadHandle?: ActiveDownloadHandle;
@@ -292,10 +304,12 @@ export class TrackStream {
     callbacks: TrackStreamCallbacks,
     foreground = mode === 'active',
     sharedCache?: SongCache,
+    diskCache?: ChunkDiskCache,
   ) {
     this.url = url;
     this.cacheKey = url;
     this.cache = sharedCache ?? new SongCache();
+    this.diskCache = diskCache;
     this.targetSampleRate = targetSampleRate;
     this.mode = mode;
     this.foreground = foreground;
@@ -337,6 +351,76 @@ export class TrackStream {
     }
     const rate = this.pcmSampleRate || fmt.sampleRate;
     return this.contiguousDecodedFrames / rate;
+  }
+
+  /**
+   * All cached `[startSeconds, endSeconds]` intervals currently available in memory.
+   * Exposes sparse seek regions so the progress bar reflects every buffered segment
+   * instead of staying pinned to the prefix touching byte 0.
+   */
+  get bufferedRanges(): Array<readonly [number, number]> {
+    const fmt = this.format;
+    const duration = fmt?.duration;
+    if (!fmt || !duration || duration <= 0) {
+      const fallback = this.bufferedSeconds;
+      return fallback > 0 ? [[0, fallback]] : [];
+    }
+    const ver = this.expectedCacheVersion();
+    const confirmed = this.knownLength();
+    if (
+      (this.downloadReachedEof && this.contiguousAvailableEnd(0) >= this.downloadEofOffset) ||
+      (confirmed !== undefined && this.cache.hasComplete(this.cacheKey, confirmed, ver))
+    ) {
+      return [[0, duration]];
+    }
+    const byteRanges = this.cache.getRanges(this.cacheKey, ver);
+    const ov = this.overflowPart;
+    const mergedBytes: Array<[number, number]> = byteRanges.map(([s, e]) => [s, e]);
+    if (ov && ov.bytes.byteLength > 0) {
+      const ovStart = ov.start;
+      const ovEnd = ov.start + ov.bytes.byteLength;
+      mergedBytes.push([ovStart, ovEnd]);
+      mergedBytes.sort((a, b) => a[0] - b[0]);
+      const compact: Array<[number, number]> = [];
+      for (const [s, e] of mergedBytes) {
+        const last = compact[compact.length - 1];
+        if (last && s <= last[1]) {
+          if (e > last[1]) last[1] = e;
+        } else {
+          compact.push([s, e]);
+        }
+      }
+      mergedBytes.length = 0;
+      mergedBytes.push(...compact);
+    }
+    const est = this.estimatedLength();
+    const toSeconds = (byteOffset: number, isEnd: boolean): number | null => {
+      if (est && est > 0) {
+        if (!isEnd && byteOffset <= fmt.dataOffset) return 0;
+        if (isEnd && byteOffset >= est) return duration;
+        return Math.min(duration, Math.max(0, (byteOffset / est) * duration));
+      }
+      if (fmt.byteRate && fmt.byteRate > 0) {
+        if (byteOffset <= fmt.dataOffset) return 0;
+        return Math.min(duration, Math.max(0, (byteOffset - fmt.dataOffset) / fmt.byteRate));
+      }
+      return null;
+    };
+    const timeRanges: Array<[number, number]> = [];
+    for (const [bStart, bEnd] of mergedBytes) {
+      const s = toSeconds(bStart, false);
+      const e = toSeconds(bEnd, true);
+      if (s === null || e === null || e <= s) continue;
+      const last = timeRanges[timeRanges.length - 1];
+      if (last && s <= last[1] + 0.05) {
+        if (e > last[1]) last[1] = e;
+      } else {
+        timeRanges.push([s, e]);
+      }
+    }
+    if (timeRanges.length > 0) return timeRanges;
+    const fallback = this.bufferedSeconds;
+    return fallback > 0 ? [[0, fallback]] : [];
   }
 
   private expectedCacheVersion(): number | undefined {
@@ -417,32 +501,24 @@ export class TrackStream {
   }
 
   /**
-   * Whether to download the rest of the file now instead of a short window: it fits the cache,
-   * data saving is off, and the listener seeked or kept playing past {@link FILL_AFTER_SECONDS}.
+   * Whether to download the rest of the file to EOF so the progress bar fills to 100% and
+   * later seeks hit RAM: true for active playback whenever the file fits within
+   * {@link FILL_CACHE_SHARE} of the cache budget and data saving is off.
    */
   private shouldFill(): boolean {
     if (this.mode !== 'active' || prefersReducedData()) return false;
     const estLength = this.estimatedLength();
-    if (estLength === undefined || estLength > Math.floor(this.cache.maxBytes * FILL_CACHE_SHARE)) {
-      return false;
-    }
-    return this.hasListenIntent();
-  }
-
-  /** Whether the listener seeked or kept playing past {@link FILL_AFTER_SECONDS}. */
-  private hasListenIntent(): boolean {
-    if (!this.listenIntent && (this.callbacks.getPlaybackTime?.() ?? 0) >= FILL_AFTER_SECONDS) {
-      this.listenIntent = true;
-    }
-    return this.listenIntent;
+    return (
+      estLength !== undefined && estLength <= Math.floor(this.cache.maxBytes * FILL_CACHE_SHARE)
+    );
   }
 
   /**
-   * Unread bytes to keep ahead of the decoder: a short window until the listener commits
-   * (skipping a track wastes little), then {@link FORWARD_BUFFER_SECONDS} bounded by the cache.
+   * Unread bytes to keep ahead of the decoder for files too large to cache whole:
+   * {@link FORWARD_BUFFER_SECONDS} bounded by the cache, or a compact window under Save-Data / 2G.
    */
   private forwardBufferBytes(): number {
-    if (this.mode !== 'active' || prefersReducedData() || !this.hasListenIntent()) {
+    if (this.mode !== 'active' || prefersReducedData()) {
       return MAX_UNCACHED_AHEAD_BYTES;
     }
     const duration = this.format?.duration;
@@ -486,6 +562,38 @@ export class TrackStream {
 
   private rangeReuseDistance(): number {
     return this.acceptRanges === false ? Number.POSITIVE_INFINITY : RANGE_SEEK_REUSE_BYTES;
+  }
+
+  /**
+   * Exclusive end byte for the next bounded Range request starting at `startOffset`:
+   * - Byte 0 (and preloads) request a compact 2 MiB window so fast skips and next-track
+   *   preloads never transfer tens of megabytes in the background.
+   * - Subsequent active requests snap their end onto the 4 MiB chunk grid (at least 2 MiB
+   *   wide) so each completed 206 chunk stays clean, aligned, and HTTP-cache friendly.
+   * - Clamped to the start of any already-cached bytes ahead and the known file length so
+   *   bytes are never requested twice.
+   */
+  private nextRangeEnd(startOffset: number): number {
+    let targetEnd: number;
+    if (startOffset === 0 || this.mode === 'preload') {
+      targetEnd = startOffset + INITIAL_RANGE_BYTES;
+    } else {
+      const minEnd = startOffset + MIN_RANGE_CHUNK_BYTES;
+      targetEnd = Math.ceil(minEnd / RANGE_CHUNK_BYTES) * RANGE_CHUNK_BYTES;
+    }
+    const nextCached = this.cache.nextCachedStart(
+      this.cacheKey,
+      startOffset,
+      this.expectedCacheVersion(),
+    );
+    if (nextCached !== undefined && nextCached > startOffset) {
+      targetEnd = Math.min(targetEnd, nextCached);
+    }
+    const known = this.knownLength();
+    if (known !== undefined && known > startOffset) {
+      targetEnd = Math.min(targetEnd, known);
+    }
+    return Math.max(startOffset + 1, targetEnd);
   }
 
   private downloadCovers(offset: number, maxDistance = Number.POSITIVE_INFINITY): boolean {
@@ -616,6 +724,9 @@ export class TrackStream {
     this.contentType = meta?.contentType ?? '';
     this.acceptRanges = meta?.acceptRanges;
     this.resolvedUrl = meta?.resolvedUrl;
+    this.etag = meta?.etag;
+    this.networkValidated = Boolean(meta?.etag && this.contiguousAvailableEnd(0) > 0);
+    this.diskPersistCommitted = false;
 
     if (hadEmitted && this.mode === 'active') {
       this.callbacks.onReset?.(this.pendingVersionReseek ?? 0);
@@ -658,9 +769,14 @@ export class TrackStream {
       if (meta.contentType) this.contentType = meta.contentType;
       if (meta.acceptRanges !== undefined) this.acceptRanges = meta.acceptRanges;
       if (meta.resolvedUrl !== undefined) this.resolvedUrl = meta.resolvedUrl;
+      if (meta.etag !== undefined) this.etag = meta.etag;
     }
 
     const cachedEnd = this.contiguousAvailableEnd(0);
+    if (cachedEnd > 0 && meta?.etag) {
+      // Prefix was already verified against the server earlier in this page session.
+      this.networkValidated = true;
+    }
     const eofBound = meta?.eofOffset ?? (meta?.complete ? meta.contentLength : undefined);
     if (eofBound !== undefined && cachedEnd >= eofBound) {
       // Entire track is already present in the shared SongCache (e.g. loop:'one' or recent rewind).
@@ -841,8 +957,12 @@ export class TrackStream {
     const seekLengthHint = this.container === 'wav' ? this.knownLength() : this.estimatedLength();
     const plan = demuxer.seekPlan(targetSeconds, seekLengthHint);
     if (!plan) return null;
-    // Seeking signals intent to stay on this track, so a file that fits starts filling the cache.
-    this.listenIntent = true;
+
+    // Seeking signals active engagement with this track, unlocking L2 disk persistence.
+    if (!this.diskPersistCommitted && this.mode === 'active') {
+      this.diskPersistCommitted = true;
+      this.persistAllCachedCanonicalChunks();
+    }
 
     const gen = ++this.streamGen;
     this.pendingVersionReseek = undefined;
@@ -1295,14 +1415,42 @@ export class TrackStream {
       for (;;) {
         const before = state.position;
         try {
+          const diskHit = await this.tryReadDiskChunk(dGen, state, dlHandle);
+          if (this.aborted || dGen !== this.downloadGen) return;
+          if (diskHit) {
+            if (!this.reachesKnownEnd(state.position)) {
+              resumes = 0;
+              await this.waitDownloadBackpressure(dGen, dlHandle);
+              if (this.aborted || dGen !== this.downloadGen) return;
+              continue;
+            }
+            this.downloadReachedEof = true;
+            this.downloadEofOffset = state.position;
+            if (state.position > 0) this.confirmedLength = state.position;
+            const ver = this.expectedCacheVersion();
+            this.cache.markEof(this.cacheKey, state.position, ver);
+            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+            this.wakeData();
+            this.scheduleGapFill(dGen);
+            return;
+          }
           await this.readConnection(dGen, state, dlHandle);
-          if (state.skippedCached) {
+          if (state.skippedCached || state.chunkCompleted) {
             state.skippedCached = false;
+            state.chunkCompleted = false;
             if (this.aborted || dGen !== this.downloadGen) return;
+            if (this.acceptRanges === true) {
+              const cachedEnd = this.contiguousAvailableEnd(state.position);
+              if (cachedEnd > state.position) {
+                state.position = cachedEnd;
+                this.downloadPosition = cachedEnd;
+                dlHandle.position = cachedEnd;
+              }
+            }
             if (!this.reachesKnownEnd(state.position)) {
               // This connection made progress, so the next one gets a fresh resume budget.
               resumes = 0;
-              // Resume after the cached run, once playback needs more data.
+              // Pause cleanly between chunks (with no open HTTP socket) until playback needs more.
               await this.waitDownloadBackpressure(dGen, dlHandle);
               if (this.aborted || dGen !== this.downloadGen) return;
               continue;
@@ -1420,6 +1568,107 @@ export class TrackStream {
   }
 
   /**
+   * Look up the canonical aligned chunk containing `state.position` in the persistent L2
+   * Cache API store. Only runs after the server's current ETag & total length have been
+   * confirmed in this session, so stale/updated audio files can never be spliced in.
+   */
+  private async tryReadDiskChunk(
+    dGen: number,
+    state: DownloadState,
+    dlHandle: ActiveDownloadHandle,
+  ): Promise<boolean> {
+    const total = this.confirmedLength;
+    if (
+      !this.diskCache ||
+      !this.networkValidated ||
+      !this.etag ||
+      total === undefined ||
+      total <= 0 ||
+      this.acceptRanges === false
+    ) {
+      return false;
+    }
+    const canon = canonicalChunkFor(state.position, total);
+    if (!canon) return false;
+    const [cStart, cEnd] = canon;
+    const bytes = await this.diskCache.get(this.etag, total, cStart, cEnd);
+    if (!bytes || this.aborted || dGen !== this.downloadGen) return false;
+    if (!this.storeChunk(cStart, bytes, dGen)) return true;
+    const nextPos = Math.max(cEnd, this.contiguousAvailableEnd(cStart));
+    state.position = nextPos;
+    this.downloadPosition = nextPos;
+    dlHandle.position = nextPos;
+    this.wakeData();
+    if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+    return true;
+  }
+
+  /**
+   * Once active playback crosses {@link DISK_PERSIST_AFTER_SECONDS}, unlock L2 disk persistence
+   * and flush any canonical chunks already sitting in RAM SongCache.
+   */
+  private maybeCommitDiskPersist(): void {
+    if (this.diskPersistCommitted || this.mode !== 'active' || prefersReducedData()) return;
+    if ((this.callbacks.getPlaybackTime?.() ?? 0) < DISK_PERSIST_AFTER_SECONDS) return;
+    this.diskPersistCommitted = true;
+    this.persistAllCachedCanonicalChunks();
+  }
+
+  /**
+   * Persist any canonical 2–4 MiB chunks overlapped by `[fromOffset, toOffset)` that are now
+   * contiguously complete in RAM SongCache (subject to the L2 admission gates).
+   */
+  private persistCanonicalChunks(fromOffset: number, toOffset: number): void {
+    this.maybeCommitDiskPersist();
+    const total = this.confirmedLength;
+    if (
+      !this.diskCache ||
+      !this.diskPersistCommitted ||
+      this.mode !== 'active' ||
+      prefersReducedData() ||
+      !this.etag ||
+      total === undefined ||
+      !this.diskCache.isEligibleSize(total) ||
+      toOffset <= fromOffset
+    ) {
+      return;
+    }
+    const ver = this.expectedCacheVersion();
+    let cursor = fromOffset;
+    while (cursor < toOffset) {
+      const canon = canonicalChunkFor(cursor, total);
+      if (!canon) break;
+      const [cStart, cEnd] = canon;
+      if (!this.diskCache.hasKnown(this.etag, total, cStart, cEnd)) {
+        const exact = this.cache.readExactRange(this.cacheKey, cStart, cEnd, ver);
+        if (exact) {
+          void this.diskCache.put(this.etag, total, cStart, cEnd, exact);
+        }
+      }
+      cursor = cEnd;
+    }
+  }
+
+  /** Backfill all currently cached RAM ranges into L2 disk cache once admission unlocks. */
+  private persistAllCachedCanonicalChunks(): void {
+    const total = this.confirmedLength;
+    if (
+      !this.diskCache ||
+      !this.diskPersistCommitted ||
+      this.mode !== 'active' ||
+      prefersReducedData() ||
+      !this.etag ||
+      total === undefined ||
+      !this.diskCache.isEligibleSize(total)
+    ) {
+      return;
+    }
+    for (const [start, end] of this.cache.getRanges(this.cacheKey, this.expectedCacheVersion())) {
+      this.persistCanonicalChunks(start, end);
+    }
+  }
+
+  /**
    * Read one HTTP response, starting at `state.position`, into the byte cache.
    * Throws on failure; `state.transportError` marks network-side failures.
    */
@@ -1441,9 +1690,15 @@ export class TrackStream {
 
     try {
       const headers: Record<string, string> = {};
+      const readStartOffset = state.position;
       const resuming = state.position > state.startOffset;
-      let ranged = state.position > 0 && this.acceptRanges !== false;
-      if (ranged) headers.Range = `bytes=${state.position}-`;
+      const useResolved = state.position > 0;
+      const targetUrl = useResolved ? (this.resolvedUrl ?? this.url) : this.url;
+      let ranged = this.acceptRanges !== false && !/^(?:blob|data):/i.test(targetUrl);
+      if (ranged) {
+        const rangeEnd = this.nextRangeEnd(state.position);
+        headers.Range = `bytes=${state.position}-${rangeEnd - 1}`;
+      }
 
       // Only initial track startup uses the tight 4s timeout so broken/CORS URLs fail over fast;
       // mid-track Range seeks and reconnects on an already-working stream use the full 12s budget.
@@ -1451,15 +1706,20 @@ export class TrackStream {
         this.foreground && !this.hasProducedAudio && !resuming ? STARTUP_STALL_MS : STREAM_STALL_MS;
       try {
         response = await transport(
-          this.fetchWithFallback({ headers }, controller, headerTimeout, ranged),
+          this.fetchWithFallback({ headers }, controller, headerTimeout, useResolved),
         );
       } catch (error) {
-        // Probing an unknown server: an engine that still preflights cross-origin Range
-        // fails the request outright if the server rejects OPTIONS. Retry once plainly.
+        // Probing an unknown server: an engine that preflights cross-origin Range (or a server
+        // rejecting Range with 400/501) fails the initial request. Retry once without Range.
+        const rangeRejected =
+          error instanceof TypeError ||
+          (state.position === 0 &&
+            error instanceof AudioHttpError &&
+            (error.status === 400 || error.status === 501));
         if (
           !ranged ||
           this.acceptRanges !== undefined ||
-          !(error instanceof TypeError) ||
+          !rangeRejected ||
           this.aborted ||
           dGen !== this.downloadGen
         ) {
@@ -1469,11 +1729,13 @@ export class TrackStream {
         delete headers.Range;
         state.transportError = undefined;
         response = await transport(
-          this.fetchWithFallback({ headers }, controller, headerTimeout, false),
+          this.fetchWithFallback({ headers }, controller, headerTimeout, useResolved),
         );
-        // Only a plain request succeeding where the ranged one failed proves Range is
-        // the problem (a real outage fails both and leaves support unknown).
-        this.acceptRanges = false;
+        // Only disable Range when the same endpoint answered directly; if a redirector rejected
+        // preflight before forwarding to a Range-capable CDN, let the resolved CDN decide.
+        if (!response.redirected && (!response.url || response.url === targetUrl)) {
+          this.acceptRanges = false;
+        }
       }
       if (this.aborted || dGen !== this.downloadGen) {
         void response.body?.cancel().catch(() => {});
@@ -1632,6 +1894,8 @@ export class TrackStream {
           this.wireContentLength = wireResponseLength;
         }
       }
+      this.networkValidated = true;
+      this.etag = etag ?? this.cache.getMeta(this.cacheKey, this.expectedCacheVersion())?.etag;
       if (bodyStart > state.position) {
         throw new UnsupportedStreamError('Server returned a range past the requested offset');
       }
@@ -1676,20 +1940,47 @@ export class TrackStream {
           if (!this.storeChunk(chunkOffset, slice, dGen)) return;
           this.wakeData();
         }
+        this.persistCanonicalChunks(readStartOffset, state.position);
+        if (
+          response.status === 206 &&
+          rangeExpectedEnd !== undefined &&
+          !this.reachesKnownEnd(state.position)
+        ) {
+          state.chunkCompleted = true;
+        }
         completed = true;
         return;
       }
 
       reader = response.body.getReader();
+      // A server-honored bounded 206 chunk (<= 2 * RANGE_CHUNK_BYTES) drains straight into the
+      // cache so the HTTP/2 stream closes cleanly (no mid-chunk hang/abort and cacheable 206);
+      // backpressure pauses between chunks in runDownload instead. Unbounded 200/206 streams
+      // still pause mid-stream.
+      const isBoundedChunk =
+        response.status === 206 &&
+        rangeExpectedEnd !== undefined &&
+        rangeExpectedEnd - bodyStart <= RANGE_CHUNK_BYTES * 2;
       while (!this.aborted && dGen === this.downloadGen) {
-        await this.waitDownloadBackpressure(dGen, dlHandle);
-        if (this.aborted || dGen !== this.downloadGen) break;
+        if (!isBoundedChunk || this.overflowPart) {
+          await this.waitDownloadBackpressure(dGen, dlHandle);
+          if (this.aborted || dGen !== this.downloadGen) break;
+        }
 
         const stallMs = this.hasProducedAudio ? STREAM_STALL_MS : STARTUP_STALL_MS;
         const { done, value } = await transport(this.readChunkWithStallTimeout(reader, stallMs));
         if (this.aborted || dGen !== this.downloadGen) break;
         if (done) {
-          if (this.confirmedLength !== undefined && state.position < this.confirmedLength) {
+          if (response.status === 206 && rangeExpectedEnd !== undefined) {
+            if (state.position < rangeExpectedEnd) {
+              // The connection closed before delivering the full requested 206 byte range.
+              state.transportError = new StreamStallError('Audio stream ended early');
+              throw state.transportError;
+            }
+            if (!this.reachesKnownEnd(state.position)) {
+              state.chunkCompleted = true;
+            }
+          } else if (this.confirmedLength !== undefined && state.position < this.confirmedLength) {
             // The connection closed early before reaching a confirmed uncompressed byte length.
             state.transportError = new StreamStallError('Audio stream ended early');
             throw state.transportError;
@@ -1710,6 +2001,7 @@ export class TrackStream {
               this.expectedCacheVersion(),
             );
           }
+          this.persistCanonicalChunks(readStartOffset, state.position);
           completed = true;
           return;
         }
@@ -1763,6 +2055,7 @@ export class TrackStream {
             (cachedEnd - state.position >= RANGE_SEEK_REUSE_BYTES ||
               this.reachesKnownEnd(cachedEnd))
           ) {
+            this.persistCanonicalChunks(readStartOffset, state.position);
             state.position = cachedEnd;
             this.downloadPosition = cachedEnd;
             dlHandle.position = cachedEnd;
@@ -1917,6 +2210,7 @@ export class TrackStream {
         }
         this.wakeDownload();
         this.maybeResumeDownload(readPos);
+        this.maybeCommitDiskPersist();
 
         if (approxCalib && this.demuxer && this.format) {
           const probePackets = this.demuxer.push(slice);

@@ -67,9 +67,9 @@ export interface MetaUpdateResult {
 const LOW_MEMORY_CACHE_BYTES = 32 * 1024 * 1024;
 /** Phones and tablets that do not report their memory (e.g. iOS Safari). */
 const MOBILE_CACHE_BYTES = 64 * 1024 * 1024;
-/** Desktops with unreported or mid-range memory: holds two to three lossless tracks. */
-const DESKTOP_CACHE_BYTES = 128 * 1024 * 1024;
-/** Devices reporting 8 GB or more (the `deviceMemory` ceiling): holds several lossless tracks. */
+/** Mid-range desktops reporting 5–7 GB (`deviceMemory`). */
+const MID_MEMORY_CACHE_BYTES = 128 * 1024 * 1024;
+/** Desktops with 8 GB+ or unreported memory (Safari/Firefox desktop): holds a Hi-Res FLAC without self-eviction. */
 const HIGH_MEMORY_CACHE_BYTES = 256 * 1024 * 1024;
 /** Protect a small unread window ahead of each active decoder from LRU eviction. */
 export const DEFAULT_PROTECT_AHEAD = 2 * 1024 * 1024;
@@ -79,11 +79,11 @@ export function defaultSongCacheBudget(): number {
   const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   if (typeof mem === 'number') {
     if (mem <= 4) return LOW_MEMORY_CACHE_BYTES;
-    return mem >= 8 ? HIGH_MEMORY_CACHE_BYTES : DESKTOP_CACHE_BYTES;
+    return mem >= 8 ? HIGH_MEMORY_CACHE_BYTES : MID_MEMORY_CACHE_BYTES;
   }
   return /mobile|android|iphone|ipad/i.test(navigator.userAgent)
     ? MOBILE_CACHE_BYTES
-    : DESKTOP_CACHE_BYTES;
+    : HIGH_MEMORY_CACHE_BYTES;
 }
 
 export class SongCache {
@@ -496,6 +496,86 @@ export class SongCache {
       cursor = part.end;
     }
     return cursor;
+  }
+
+  /**
+   * Lowest cached byte offset strictly greater than `afterOffset`, or `undefined` when
+   * no cached bytes follow. Used to clamp bounded Range requests so they never overlap
+   * already-cached regions.
+   */
+  nextCachedStart(key: string, afterOffset: number, expectedVersion?: number): number | undefined {
+    const source = this.sources.get(key);
+    if (!source) return undefined;
+    if (
+      expectedVersion !== undefined &&
+      expectedVersion > 0 &&
+      source.version !== expectedVersion
+    ) {
+      return undefined;
+    }
+    for (const part of source.parts) {
+      if (part.start > afterOffset) return part.start;
+    }
+    return undefined;
+  }
+
+  /** Merged contiguous `[start, end)` byte intervals currently cached for `(key, expectedVersion)`. */
+  getRanges(key: string, expectedVersion?: number): Array<readonly [number, number]> {
+    const source = this.sources.get(key);
+    if (!source) return [];
+    if (
+      expectedVersion !== undefined &&
+      expectedVersion > 0 &&
+      source.version !== expectedVersion
+    ) {
+      return [];
+    }
+    const ranges: Array<[number, number]> = [];
+    for (const part of source.parts) {
+      if (part.end <= part.start) continue;
+      const last = ranges[ranges.length - 1];
+      if (last && part.start <= last[1]) {
+        if (part.end > last[1]) last[1] = part.end;
+      } else {
+        ranges.push([part.start, part.end]);
+      }
+    }
+    return ranges;
+  }
+
+  /**
+   * Copy the exact contiguous byte range `[start, end)` into a single `Uint8Array`,
+   * or return `null` if any byte in `[start, end)` is missing or the version changed.
+   */
+  readExactRange(
+    key: string,
+    start: number,
+    end: number,
+    expectedVersion?: number,
+  ): Uint8Array | null {
+    if (start < 0 || end <= start) return null;
+    const source = this.sources.get(key);
+    if (!source) return null;
+    if (
+      expectedVersion !== undefined &&
+      expectedVersion > 0 &&
+      source.version !== expectedVersion
+    ) {
+      return null;
+    }
+    if (this.contiguousEnd(key, start, expectedVersion) < end) return null;
+    const out = new Uint8Array(end - start);
+    let cursor = start;
+    for (const part of source.parts) {
+      if (part.end <= cursor) continue;
+      if (part.start > cursor) return null;
+      const takeStart = cursor - part.start;
+      const takeEnd = Math.min(part.end, end) - part.start;
+      out.set(part.bytes.subarray(takeStart, takeEnd), cursor - start);
+      cursor += takeEnd - takeStart;
+      if (cursor >= end) break;
+    }
+    return cursor >= end ? out : null;
   }
 
   /** Whether `[0, totalLength)` is completely covered in memory without gaps. */
