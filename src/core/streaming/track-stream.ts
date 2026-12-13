@@ -1,5 +1,6 @@
 import {
   type ChunkDiskCache,
+  DEFAULT_MIN_DISK_FILE_BYTES,
   INITIAL_RANGE_BYTES,
   MIN_RANGE_CHUNK_BYTES,
   RANGE_CHUNK_BYTES,
@@ -565,18 +566,39 @@ export class TrackStream {
   }
 
   /**
+   * Whether a file whose total length is already known from the initial 2 MiB probe is small
+   * enough to fetch its entire remainder in one Range request: true for foreground playback
+   * (including the brief worklet-setup phase before promotion) whenever data saving is off,
+   * the file fits inside the RAM fill budget, and it stays below the L2 disk-cache threshold
+   * (so aligned 4 MiB chunks provide no disk-cache reuse benefit).
+   */
+  private shouldFetchRemainderWhole(known: number): boolean {
+    if (!this.foreground || prefersReducedData()) return false;
+    if (known > Math.floor(this.cache.maxBytes * FILL_CACHE_SHARE)) return false;
+    const diskThreshold = this.diskCache?.minFileBytes ?? DEFAULT_MIN_DISK_FILE_BYTES;
+    return known < diskThreshold;
+  }
+
+  /**
    * Exclusive end byte for the next bounded Range request starting at `startOffset`:
-   * - Byte 0 (and preloads) request a compact 2 MiB window so fast skips and next-track
-   *   preloads never transfer tens of megabytes in the background.
-   * - Subsequent active requests snap their end onto the 4 MiB chunk grid (at least 2 MiB
-   *   wide) so each completed 206 chunk stays clean, aligned, and HTTP-cache friendly.
-   * - Clamped to the start of any already-cached bytes ahead and the known file length so
-   *   bytes are never requested twice.
+   * - Byte 0 (and background next-track preloads) request a compact 2 MiB window so fast skips
+   *   and preloads never transfer tens of megabytes in the background.
+   * - Once the initial 2 MiB probe learns the total length, small RAM-only files (under the
+   *   L2 disk-cache threshold and fitting inside the RAM fill budget) fetch their remainder in
+   *   a single Range request to cut extra RTTs.
+   * - Larger files (eligible for L2 disk caching or exceeding the RAM fill budget) snap their
+   *   end onto the 4 MiB chunk grid (at least 2 MiB wide) so each completed 206 chunk stays
+   *   clean, aligned, and disk-cache reusable.
+   * - Always clamped to the start of any already-cached bytes ahead and the known file length
+   *   so bytes are never requested twice.
    */
   private nextRangeEnd(startOffset: number): number {
+    const known = this.knownLength();
     let targetEnd: number;
-    if (startOffset === 0 || this.mode === 'preload') {
+    if (startOffset === 0 || !this.foreground) {
       targetEnd = startOffset + INITIAL_RANGE_BYTES;
+    } else if (known !== undefined && this.shouldFetchRemainderWhole(known)) {
+      targetEnd = known;
     } else {
       const minEnd = startOffset + MIN_RANGE_CHUNK_BYTES;
       targetEnd = Math.ceil(minEnd / RANGE_CHUNK_BYTES) * RANGE_CHUNK_BYTES;
@@ -589,7 +611,6 @@ export class TrackStream {
     if (nextCached !== undefined && nextCached > startOffset) {
       targetEnd = Math.min(targetEnd, nextCached);
     }
-    const known = this.knownLength();
     if (known !== undefined && known > startOffset) {
       targetEnd = Math.min(targetEnd, known);
     }

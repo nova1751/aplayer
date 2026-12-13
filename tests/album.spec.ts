@@ -1695,6 +1695,109 @@ test('Cache API disk cache reuses chunks across fresh players / reloads and new 
   expect(updatedRun.requests.length).toBeGreaterThanOrEqual(3);
 });
 
+test('small files under the L2 disk-cache threshold fetch the remainder in one Range request', async ({
+  page,
+}) => {
+  const seconds = 110; // ~9.7 MB mono 44.1 kHz 16-bit WAV (< 20 MiB default disk threshold)
+  const totalBytes = 44 + rate * seconds * 2;
+  const runCase = async (urlToken: string, minFileBytes?: number) => {
+    await page.goto('/');
+    await page.evaluate(
+      async ({ frames, sampleRate, token, minBytes }) => {
+        const total = 44 + frames * 2;
+        const header = new ArrayBuffer(44);
+        const view = new DataView(header);
+        const bytes = new Uint8Array(header);
+        bytes.set([0x52, 0x49, 0x46, 0x46], 0);
+        view.setUint32(4, total - 8, true);
+        bytes.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        bytes.set([0x64, 0x61, 0x74, 0x61], 36);
+        view.setUint32(40, frames * 2, true);
+
+        const requests: string[] = [];
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (!url.includes(token)) return origFetch(input, init);
+          const range = new Headers(init?.headers).get('Range') ?? '';
+          requests.push(range);
+          const match = /bytes=(\d+)-(\d*)/.exec(range);
+          const start = match ? Number(match[1]) : 0;
+          const end = match?.[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+          const slice = new Uint8Array(end - start + 1);
+          if (start < 44) slice.set(bytes.subarray(start, Math.min(44, end + 1)), 0);
+          return Promise.resolve(
+            new Response(slice, {
+              status: 206,
+              headers: {
+                'content-type': 'audio/wav',
+                'accept-ranges': 'bytes',
+                'content-range': `bytes ${start}-${end}/${total}`,
+                'content-length': String(slice.byteLength),
+                etag: '"small-fastpath-v1"',
+              },
+            }),
+          );
+        };
+        (window as unknown as { rangeRequests: string[] }).rangeRequests = requests;
+
+        const modUrl = '/aplayer.mjs';
+        const { default: APlayer } = await import(modUrl);
+        const container = document.querySelector<HTMLElement>('#player');
+        if (!container) throw new Error('missing #player');
+        container.textContent = '';
+        const player = new APlayer({
+          container,
+          gapless:
+            minBytes === undefined
+              ? { sampleRate }
+              : { sampleRate, diskCache: { minFileBytes: minBytes } },
+          preload: 'none',
+          audio: [{ name: 'Small Track', url: `/small-fastpath/${token}.wav` }],
+        });
+        Object.assign(window, { player, rangeRequests: requests });
+      },
+      { frames: rate * seconds, sampleRate: rate, token: urlToken, minBytes: minFileBytes },
+    );
+    await page.locator('#player .aplayer-button').click();
+    await page.waitForFunction(
+      (duration) => {
+        const { buffered } = (window as unknown as { player: { audio: HTMLMediaElement } }).player
+          .audio;
+        return (
+          buffered.length === 1 && buffered.start(0) === 0 && buffered.end(0) >= duration - 0.1
+        );
+      },
+      seconds,
+      { timeout: 20_000 },
+    );
+    return page.evaluate(() => [
+      ...(window as unknown as { rangeRequests: string[] }).rangeRequests,
+    ]);
+  };
+
+  // Default 20 MiB threshold: ~9.7 MB file uses 2 Range requests (2 MiB probe + whole remainder).
+  const smallRequests = await runCase('ram-only');
+  expect(smallRequests).toEqual(['bytes=0-2097151', `bytes=2097152-${totalBytes - 1}`]);
+
+  // Disk-eligible file (>= minFileBytes): stays on the 4 MiB aligned grid for Cache API reuse.
+  const chunkedRequests = await runCase('disk-eligible', 4 * 1024 * 1024);
+  expect(chunkedRequests).toEqual([
+    'bytes=0-2097151',
+    'bytes=2097152-4194303',
+    'bytes=4194304-8388607',
+    `bytes=8388608-${totalBytes - 1}`,
+  ]);
+});
+
 test('AudioWorklet processorerror recovers cleanly to native playback from confirmed position', async ({
   page,
 }) => {
