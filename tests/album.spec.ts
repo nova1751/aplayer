@@ -1796,6 +1796,123 @@ test('small files under the L2 disk-cache threshold fetch the remainder in one R
     'bytes=4194304-8388607',
     `bytes=8388608-${totalBytes - 1}`,
   ]);
+
+  // A background-preloaded next track promoted on transition must also leave 2 MiB preload
+  // mode once activated (never stuck at 2 MiB, 2 MiB, 2 MiB...).
+  const runPreloadedCase = async (urlToken: string, minFileBytes?: number) => {
+    await page.goto('/');
+    await page.evaluate(
+      async ({ shortFrames, longFrames, sampleRate, token, minBytes }) => {
+        const makeHeader = (frames: number) => {
+          const total = 44 + frames * 2;
+          const header = new ArrayBuffer(44);
+          const view = new DataView(header);
+          const bytes = new Uint8Array(header);
+          bytes.set([0x52, 0x49, 0x46, 0x46], 0);
+          view.setUint32(4, total - 8, true);
+          bytes.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true);
+          view.setUint16(22, 1, true);
+          view.setUint32(24, sampleRate, true);
+          view.setUint32(28, sampleRate * 2, true);
+          view.setUint16(32, 2, true);
+          view.setUint16(34, 16, true);
+          bytes.set([0x64, 0x61, 0x74, 0x61], 36);
+          view.setUint32(40, frames * 2, true);
+          return { total, bytes };
+        };
+        const shortFile = makeHeader(shortFrames);
+        const longFile = makeHeader(longFrames);
+        const nextRequests: string[] = [];
+        const origFetch = window.fetch.bind(window);
+        window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const isShort = url.includes(`/${token}-1.wav`);
+          const isLong = url.includes(`/${token}-2.wav`);
+          if (!isShort && !isLong) return origFetch(input, init);
+          const f = isShort ? shortFile : longFile;
+          const range = new Headers(init?.headers).get('Range') ?? '';
+          if (isLong) nextRequests.push(range);
+          const match = /bytes=(\d+)-(\d*)/.exec(range);
+          const start = match ? Number(match[1]) : 0;
+          const end = match?.[2] ? Math.min(Number(match[2]), f.total - 1) : f.total - 1;
+          const slice = new Uint8Array(end - start + 1);
+          if (start < 44) slice.set(f.bytes.subarray(start, Math.min(44, end + 1)), 0);
+          return Promise.resolve(
+            new Response(slice, {
+              status: 206,
+              headers: {
+                'content-type': 'audio/wav',
+                'accept-ranges': 'bytes',
+                'content-range': `bytes ${start}-${end}/${f.total}`,
+                'content-length': String(slice.byteLength),
+                etag: `"preloaded-${token}"`,
+              },
+            }),
+          );
+        };
+        const modUrl = '/aplayer.mjs';
+        const { default: APlayer } = await import(modUrl);
+        const container = document.querySelector<HTMLElement>('#player');
+        if (!container) throw new Error('missing #player');
+        container.textContent = '';
+        const player = new APlayer({
+          container,
+          gapless:
+            minBytes === undefined
+              ? { sampleRate }
+              : { sampleRate, diskCache: { minFileBytes: minBytes } },
+          preload: 'none',
+          audio: [
+            { name: 'Opener', url: `/preloaded-fastpath/${token}-1.wav` },
+            { name: 'Promoted', url: `/preloaded-fastpath/${token}-2.wav` },
+          ],
+        });
+        Object.assign(window, { player, nextRequests });
+      },
+      {
+        shortFrames: Math.round(rate * 1.2),
+        longFrames: rate * seconds,
+        sampleRate: rate,
+        token: urlToken,
+        minBytes: minFileBytes,
+      },
+    );
+    await page.locator('#player .aplayer-button').click();
+    // Wait until Track 2 has preloaded (chunk 0) AND promoted to active AND buffered to 100%.
+    await page.waitForFunction(
+      (duration) => {
+        const p = (
+          window as unknown as {
+            player: { list: { index: number }; audio: HTMLMediaElement };
+          }
+        ).player;
+        const { buffered } = p.audio;
+        return (
+          p.list.index === 1 &&
+          buffered.length === 1 &&
+          buffered.start(0) === 0 &&
+          buffered.end(0) >= duration - 0.1
+        );
+      },
+      seconds,
+      { timeout: 20_000 },
+    );
+    return page.evaluate(() => [...(window as unknown as { nextRequests: string[] }).nextRequests]);
+  };
+
+  expect(await runPreloadedCase('preloaded-small')).toEqual([
+    'bytes=0-2097151',
+    `bytes=2097152-${totalBytes - 1}`,
+  ]);
+  expect(await runPreloadedCase('preloaded-large', 4 * 1024 * 1024)).toEqual([
+    'bytes=0-2097151',
+    'bytes=2097152-4194303',
+    'bytes=4194304-8388607',
+    `bytes=8388608-${totalBytes - 1}`,
+  ]);
 });
 
 test('AudioWorklet processorerror recovers cleanly to native playback from confirmed position', async ({

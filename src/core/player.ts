@@ -97,9 +97,15 @@ class APlayer {
     if (this.options.audio.length > 1) {
       this.container.classList.add('aplayer-withlist');
     }
-    if (utils.isMobile) {
-      this.container.classList.add('aplayer-mobile');
-    }
+    const coarseTouchQuery = window.matchMedia?.('(hover: none) and (pointer: coarse)');
+    const syncMobileClass = () => {
+      const coarse = coarseTouchQuery ? coarseTouchQuery.matches : utils.isMobile;
+      this.container.classList.toggle('aplayer-mobile', coarse);
+    };
+    syncMobileClass();
+    coarseTouchQuery?.addEventListener('change', syncMobileClass, {
+      signal: this.mediaListeners.signal,
+    });
 
     // save lrc
     if (this.options.lrcType === 2 || this.options.lrcType === true) {
@@ -191,6 +197,23 @@ class APlayer {
     }
 
     this.volume(this.storage.get('volume'), true);
+
+    // Sync volume changes made in other browser tabs sharing the same storageName.
+    window.addEventListener(
+      'storage',
+      (event) => {
+        if (this.destroyed || event.key !== this.options.storageName || !event.newValue) return;
+        try {
+          const parsed = JSON.parse(event.newValue) as { volume?: unknown } | null;
+          if (parsed && typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)) {
+            this.applySyncedVolume(Math.min(1, Math.max(0, parsed.volume)), false);
+          }
+        } catch {
+          // Ignore malformed external writes.
+        }
+      },
+      { signal: this.mediaListeners.signal },
+    );
   }
 
   private bindEvents() {
@@ -639,6 +662,29 @@ class APlayer {
     }
   }
 
+  /** Apply a volume/mute change synchronized from a sibling player or tab sharing storageName. */
+  private applySyncedVolume(percentage: number, muted: boolean) {
+    if (this.destroyed) return;
+    this.storage.sync('volume', percentage);
+    this.audio.volume = percentage;
+    this.audio.muted = muted;
+    this.bar.set('volume', muted ? 0 : percentage, 'height');
+    this.switchVolumeIcon();
+  }
+
+  /** Toggle mute and mirror the mute state to live sibling players sharing storageName. */
+  toggleMute() {
+    const nextMuted = !this.audio.muted;
+    this.audio.muted = nextMuted;
+    this.switchVolumeIcon();
+    this.bar.set('volume', nextMuted ? 0 : this.volume(), 'height');
+    for (const other of instances) {
+      if (other !== this && other.options.storageName === this.options.storageName) {
+        other.applySyncedVolume(other.audio.volume, nextMuted);
+      }
+    }
+  }
+
   /**
    * Set volume
    */
@@ -658,6 +704,14 @@ class APlayer {
       }
 
       this.switchVolumeIcon();
+
+      if (!nostorage) {
+        for (const other of instances) {
+          if (other !== this && other.options.storageName === this.options.storageName) {
+            other.applySyncedVolume(percentage, false);
+          }
+        }
+      }
     }
 
     return this.audio.muted ? 0 : this.audio.volume;

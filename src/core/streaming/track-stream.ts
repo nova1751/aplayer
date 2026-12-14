@@ -209,7 +209,7 @@ export class TrackStream {
   private callbacks: TrackStreamCallbacks;
 
   private mode: 'active' | 'preload';
-  private readonly foreground: boolean;
+  private foreground: boolean;
   private pausedByUser = false;
   private aborted = false;
   private finished = false;
@@ -573,7 +573,7 @@ export class TrackStream {
    * (so aligned 4 MiB chunks provide no disk-cache reuse benefit).
    */
   private shouldFetchRemainderWhole(known: number): boolean {
-    if (!this.foreground || prefersReducedData()) return false;
+    if ((!this.foreground && this.mode !== 'active') || prefersReducedData()) return false;
     if (known > Math.floor(this.cache.maxBytes * FILL_CACHE_SHARE)) return false;
     const diskThreshold = this.diskCache?.minFileBytes ?? DEFAULT_MIN_DISK_FILE_BYTES;
     return known < diskThreshold;
@@ -594,8 +594,9 @@ export class TrackStream {
    */
   private nextRangeEnd(startOffset: number): number {
     const known = this.knownLength();
+    const isForeground = this.foreground || this.mode === 'active';
     let targetEnd: number;
-    if (startOffset === 0 || !this.foreground) {
+    if (startOffset === 0 || !isForeground) {
       targetEnd = startOffset + INITIAL_RANGE_BYTES;
     } else if (known !== undefined && this.shouldFetchRemainderWhole(known)) {
       targetEnd = known;
@@ -876,7 +877,13 @@ export class TrackStream {
    * resampler state for seamless album boundaries), notifies end if already
    * complete, and wakes the network reader to continue streaming progressively.
    */
+  /** Mark a background-preloaded stream as foreground before it finishes activating. */
+  promoteForeground(): void {
+    this.foreground = true;
+  }
+
   activate(inheritedResampler?: StreamingResampler): void {
+    this.foreground = true;
     if (this.mode === 'active') {
       this.wake();
       return;

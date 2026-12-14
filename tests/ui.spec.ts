@@ -371,3 +371,157 @@ test('playlist indices are centered and keep titles left-aligned across digit wi
   const title9 = (await root.locator('.aplayer-list-title').nth(8).boundingBox())!;
   expect(Math.abs(title1.x - title9.x)).toBeLessThan(0.5);
 });
+
+test('sibling players sharing storageName sync volume and mute live while custom storageName stays isolated', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    localStorage.removeItem('aplayer-setting');
+    localStorage.removeItem('isolated-setting');
+    const host = document.body;
+    const mk = (id: string) => {
+      const el = document.createElement('div');
+      el.id = id;
+      host.appendChild(el);
+      return el;
+    };
+    const p1 = new window.APlayer({
+      container: mk('p1'),
+      preload: 'none',
+      volume: 0.7,
+      audio: [{ name: 'A', artist: 'X', url: '/a.wav' }],
+    });
+    const p2 = new window.APlayer({
+      container: mk('p2'),
+      preload: 'none',
+      volume: 0.7,
+      audio: [{ name: 'B', artist: 'Y', url: '/b.wav' }],
+    });
+    const p3 = new window.APlayer({
+      container: mk('p3'),
+      preload: 'none',
+      volume: 0.9,
+      storageName: 'isolated-setting',
+      audio: [{ name: 'C', artist: 'Z', url: '/a.wav' }],
+    });
+    Object.assign(window, { p1, p2, p3 });
+  });
+
+  // Changing volume on p1 syncs p2 immediately while leaving p3 isolated.
+  await page.evaluate(() =>
+    (window as unknown as { p1: { volume: (v: number) => void } }).p1.volume(0.25),
+  );
+  const afterVol = await page.evaluate(() => {
+    const w = window as unknown as {
+      p1: { volume: () => number };
+      p2: { volume: () => number; container: HTMLElement };
+      p3: { volume: () => number };
+    };
+    return {
+      v1: w.p1.volume(),
+      v2: w.p2.volume(),
+      v3: w.p3.volume(),
+      bar2: (w.p2.container.querySelector('.aplayer-volume') as HTMLElement).style.height,
+    };
+  });
+  expect(afterVol).toEqual({ v1: 0.25, v2: 0.25, v3: 0.9, bar2: '25%' });
+
+  // Muting p1 via the volume button mirrors mute to p2 without touching p3.
+  await page.locator('#p1 .aplayer-volume-wrap > button').click();
+  const afterMute = await page.evaluate(() => {
+    const w = window as unknown as {
+      p1: { volume: () => number; audio: { muted: boolean } };
+      p2: { volume: () => number; audio: { muted: boolean }; container: HTMLElement };
+      p3: { volume: () => number; audio: { muted: boolean } };
+    };
+    return {
+      m1: w.p1.audio.muted,
+      m2: w.p2.audio.muted,
+      m3: w.p3.audio.muted,
+      bar2: (w.p2.container.querySelector('.aplayer-volume') as HTMLElement).style.height,
+    };
+  });
+  expect(afterMute).toEqual({ m1: true, m2: true, m3: false, bar2: '0%' });
+
+  // Unmuting restores both p1 and p2.
+  await page.locator('#p1 .aplayer-volume-wrap > button').click();
+  const afterUnmute = await page.evaluate(() => {
+    const w = window as unknown as {
+      p1: { volume: () => number };
+      p2: { volume: () => number; container: HTMLElement };
+    };
+    return {
+      v1: w.p1.volume(),
+      v2: w.p2.volume(),
+      bar2: (w.p2.container.querySelector('.aplayer-volume') as HTMLElement).style.height,
+    };
+  });
+  expect(afterUnmute).toEqual({ v1: 0.25, v2: 0.25, bar2: '25%' });
+});
+
+test('volume control toggles reactively with pointer capability without reload and stays interactive', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    let coarse = true;
+    const listeners = new Set<() => void>();
+    const origMatchMedia = window.matchMedia.bind(window);
+    window.matchMedia = ((query: string) => {
+      if (query !== '(hover: none) and (pointer: coarse)') return origMatchMedia(query);
+      const mql = {
+        media: query,
+        get matches() {
+          return coarse;
+        },
+        onchange: null,
+        addEventListener: (_: string, fn: () => void, opts?: AddEventListenerOptions) => {
+          listeners.add(fn);
+          opts?.signal?.addEventListener('abort', () => listeners.delete(fn));
+        },
+        removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      } as unknown as MediaQueryList;
+      return mql;
+    }) as typeof window.matchMedia;
+    (window as unknown as { setCoarse: (v: boolean) => void }).setCoarse = (v: boolean) => {
+      coarse = v;
+      for (const fn of listeners) fn();
+    };
+  });
+  await page.addScriptTag({ url: '/APlayer.min.js' });
+  await page.evaluate(() => {
+    window.player = new window.APlayer({
+      container: document.querySelector<HTMLElement>('#player')!,
+      preload: 'none',
+      volume: 0.6,
+      audio: [{ name: 'A', artist: 'X', url: '/a.wav' }],
+    });
+  });
+
+  const root = page.locator('#player');
+  const volWrap = root.locator('.aplayer-volume-wrap');
+  // Mounted in coarse-touch mode: volume icon starts hidden (3 control icons).
+  await expect(root).toHaveClass(/aplayer-mobile/);
+  await expect(volWrap).toBeHidden();
+
+  // Switch live to fine-pointer desktop mode without reload: volume icon appears (4 icons) and works.
+  await page.evaluate(() =>
+    (window as unknown as { setCoarse: (v: boolean) => void }).setCoarse(false),
+  );
+  await expect(root).not.toHaveClass(/aplayer-mobile/);
+  await expect(volWrap).toBeVisible();
+  await volWrap.locator('> button').click();
+  expect(await page.evaluate(() => window.player.audio.muted)).toBe(true);
+
+  // Switch back to coarse-touch mode without reload: volume icon hides again cleanly.
+  await page.evaluate(() =>
+    (window as unknown as { setCoarse: (v: boolean) => void }).setCoarse(true),
+  );
+  await expect(root).toHaveClass(/aplayer-mobile/);
+  await expect(volWrap).toBeHidden();
+});

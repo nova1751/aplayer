@@ -24,9 +24,7 @@ class Controller {
     this.initOrderButton();
     this.initLoopButton();
     this.initMenuButton();
-    if (!utils.isMobile) {
-      this.initVolumeButton();
-    }
+    this.initVolumeButton();
     this.initMiniSwitcher();
     this.initSkipButton();
     this.initLrcButton();
@@ -259,15 +257,7 @@ class Controller {
 
   initVolumeButton() {
     this.player.template.volumeButton.addEventListener('click', () => {
-      if (this.player.audio.muted) {
-        this.player.audio.muted = false;
-        this.player.switchVolumeIcon();
-        this.player.bar.set('volume', this.player.volume(), 'height');
-      } else {
-        this.player.audio.muted = true;
-        this.player.switchVolumeIcon();
-        this.player.bar.set('volume', 0, 'height');
-      }
+      this.player.toggleMute();
     });
 
     const { volumeBar, volumeBarWrap } = this.player.template;

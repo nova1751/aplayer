@@ -1242,6 +1242,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
         );
         t.stream.start();
       } else {
+        t.stream.promoteForeground();
         t.stream.setCallbacks(this.makeActiveCallbacks(t));
         t.stream.setPaused(false);
       }

@@ -19,6 +19,11 @@ class Storage {
     return this.data[key];
   }
 
+  /** Update the in-memory value after another player sharing this key writes to localStorage. */
+  sync(key: 'volume', value: number) {
+    this.data[key] = value;
+  }
+
   set(key: 'volume', value: number) {
     this.data[key] = value;
     try {
