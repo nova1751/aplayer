@@ -1232,11 +1232,32 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     }
 
     this.unlockFallbackInGesture();
+    const cachedStart =
+      !t.stream && !t.pendingSeek && t.baseTime === 0 && this.songCache.contiguousEnd(t.url, 0) > 0;
     if (!t.stream?.isReady || (awaitingAudio && !cachedSeek)) {
-      t.waitingPublic = true;
-      this.emit('waiting');
-      if (revision !== this.playRevision || this.current !== t || !this.playing || this.native) {
-        return;
+      if (cachedStart) {
+        // Switching back to a track whose prefix is already in RAM usually decodes in a few ms;
+        // defer the loading spinner by SEEK_WAIT_GRACE_MS so cached switches do not flash.
+        this.clearWaitingGrace();
+        this.waitingGraceTimer = window.setTimeout(() => {
+          this.waitingGraceTimer = undefined;
+          if (
+            this.current === t &&
+            this.playing &&
+            !this.native &&
+            !t.waitingPublic &&
+            (t.workletId === undefined || t.awaitingFirstFrame || t.underrun)
+          ) {
+            t.waitingPublic = true;
+            this.emit('waiting');
+          }
+        }, SEEK_WAIT_GRACE_MS);
+      } else {
+        t.waitingPublic = true;
+        this.emit('waiting');
+        if (revision !== this.playRevision || this.current !== t || !this.playing || this.native) {
+          return;
+        }
       }
     }
 
@@ -1340,7 +1361,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
           }
         }
         const startFrames =
-          isCachedSeek && this.ctx
+          (isCachedSeek || (cachedStart && !postSeekStart && t.stream.isAheadCached)) && this.ctx
             ? Math.ceil(CACHED_SEEK_BUFFER_SECONDS * this.ctx.sampleRate)
             : undefined;
         // Wait for the worklet to confirm actual output before emitting `playing` so slow first

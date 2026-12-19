@@ -384,12 +384,22 @@ export class TrackStream {
     }
   }
 
+  private isFullyCached(): boolean {
+    const ver = this.expectedCacheVersion();
+    const confirmed = this.knownLength();
+    return Boolean(
+      (this.downloadReachedEof &&
+        this.downloadEofOffset > 0 &&
+        this.contiguousAvailableEnd(0) >= this.downloadEofOffset) ||
+        (confirmed !== undefined && this.cache.hasComplete(this.cacheKey, confirmed, ver)),
+    );
+  }
+
   private emitProgress(force = false): void {
     const fmt = this.format;
     if (!fmt || this.aborted) return;
     const secs = this.bufferedSeconds;
-    const dur = fmt.duration ?? 0;
-    const complete = dur > 0 && secs >= dur;
+    const complete = this.isFullyCached();
     if (!force && complete && this.lastProgressComplete) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!force && !complete && complete === this.lastProgressComplete) {
@@ -434,11 +444,7 @@ export class TrackStream {
       return fallback > 0 ? [[0, fallback]] : [];
     }
     const ver = this.expectedCacheVersion();
-    const confirmed = this.knownLength();
-    if (
-      (this.downloadReachedEof && this.contiguousAvailableEnd(0) >= this.downloadEofOffset) ||
-      (confirmed !== undefined && this.cache.hasComplete(this.cacheKey, confirmed, ver))
-    ) {
+    if (this.isFullyCached()) {
       return [[0, duration]];
     }
     const byteRanges = this.cache.getRanges(this.cacheKey, ver);
@@ -524,12 +530,7 @@ export class TrackStream {
   private downloadedSeconds(): number {
     const fmt = this.format;
     if (!fmt?.duration || fmt.duration <= 0) return 0;
-    const ver = this.expectedCacheVersion();
-    const confirmed = this.knownLength();
-    if (
-      (this.downloadReachedEof && this.contiguousAvailableEnd(0) >= this.downloadEofOffset) ||
-      (confirmed !== undefined && this.cache.hasComplete(this.cacheKey, confirmed, ver))
-    ) {
+    if (this.isFullyCached()) {
       return fmt.duration;
     }
     const est = this.estimatedLength();
@@ -2344,7 +2345,10 @@ export class TrackStream {
         this.decodeOffset = nextByte;
         if (this.cachePin) this.cachePin.readPos = nextByte;
         const cachedEndAtProbe = this.contiguousAvailableEnd(nextByte);
-        if (!this.isOffsetCoveredByDownload(cachedEndAtProbe, this.rangeReuseDistance())) {
+        if (
+          !this.isAtEof(cachedEndAtProbe) &&
+          !this.isOffsetCoveredByDownload(cachedEndAtProbe, this.rangeReuseDistance())
+        ) {
           if (this.downloadActive) this.stopDownload();
           this.overflowPart = undefined;
           this.downloadError = undefined;
