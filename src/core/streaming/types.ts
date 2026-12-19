@@ -58,6 +58,11 @@ export interface SeekTarget {
   streamSample: number;
   /** True when byteOffset was estimated without a seek index and should be calibrated from frame headers. */
   approximate?: boolean;
+  /** Optional known upper bound strictly after `targetSample` for tighter in-memory binary refinement. */
+  upperBound?: {
+    byteOffset: number;
+    sample: number;
+  };
 }
 
 export interface StreamDemuxer {

@@ -38,6 +38,10 @@ interface CacheSource {
   parts: CachePart[];
   meta: CachedTrackMeta;
   listeners: Set<() => void>;
+  /** Cached contiguous byte offset from 0, invalidated whenever `parts` changes. */
+  prefixEndCache?: number;
+  /** Cached merged `[start, end)` intervals, invalidated whenever `parts` changes. */
+  rangesCache?: Array<readonly [number, number]>;
 }
 
 export interface CachePin {
@@ -73,6 +77,32 @@ const MID_MEMORY_CACHE_BYTES = 128 * 1024 * 1024;
 const HIGH_MEMORY_CACHE_BYTES = 256 * 1024 * 1024;
 /** Protect a small unread window ahead of each active decoder from LRU eviction. */
 export const DEFAULT_PROTECT_AHEAD = 2 * 1024 * 1024;
+/** Upper size bound for lazily coalesced contiguous cache parts (preserves fine-grained LRU eviction). */
+const COALESCE_PART_MAX_BYTES = 1024 * 1024;
+
+/** First index `i` with `parts[i].end > offset`, or `parts.length` if none. */
+function findFirstEndingAfter(parts: readonly CachePart[], offset: number): number {
+  let lo = 0;
+  let hi = parts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (parts[mid].end <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** First index `i` with `parts[i].start > offset`, or `parts.length` if none. */
+function findFirstStartingAfter(parts: readonly CachePart[], offset: number): number {
+  let lo = 0;
+  let hi = parts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (parts[mid].start <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 export function defaultSongCacheBudget(): number {
   if (typeof navigator === 'undefined') return MOBILE_CACHE_BYTES;
@@ -105,6 +135,11 @@ export class SongCache {
   /** Number of tracked source keys (exposed for leak testing). */
   get sourceCount(): number {
     return this.sources.size;
+  }
+
+  /** Number of stored byte intervals for `key` (exposed for fragmentation testing). */
+  getPartCount(key: string): number {
+    return this.sources.get(key)?.parts.length ?? 0;
   }
 
   private getOrCreate(key: string): CacheSource {
@@ -326,9 +361,76 @@ export class SongCache {
     return false;
   }
 
+  private invalidateLayout(source: CacheSource): void {
+    source.prefixEndCache = undefined;
+    source.rangesCache = undefined;
+  }
+
   private dropSourceParts(source: CacheSource): void {
     for (const part of source.parts) this.totalBytes -= part.bytes.byteLength;
     source.parts.length = 0;
+    this.invalidateLayout(source);
+  }
+
+  /**
+   * Lazily coalesce a contiguous run of small adjacent parts around `pivotIdx` into one
+   * bounded buffer (up to `maxMerged` bytes) in a single linear allocation + copy.
+   * Prevents 100+ MiB downloads arriving in 16–64 KiB stream chunks from fracturing into
+   * thousands of tiny parts while keeping O(1)-amortized copy cost and fine LRU granularity.
+   */
+  private compactAround(source: CacheSource, pivotIdx: number): void {
+    const maxMerged = Math.min(COALESCE_PART_MAX_BYTES, Math.floor(this.maxBytes / 32));
+    if (maxMerged < 64 * 1024) return;
+    // Only coalesce small unmerged parts (< minMerged) once their contiguous run reaches minMerged.
+    // Because the resulting merged part is >= minMerged, every byte is copied at most once (1x, never quadratic).
+    const minMerged = maxMerged >>> 1;
+    const parts = source.parts;
+    if (pivotIdx < 0 || pivotIdx >= parts.length) return;
+    if (parts[pivotIdx].bytes.byteLength >= minMerged) return;
+
+    let left = pivotIdx;
+    let right = pivotIdx;
+    let runBytes = parts[pivotIdx].bytes.byteLength;
+
+    while (left > 0) {
+      const prev = parts[left - 1];
+      const cur = parts[left];
+      if (prev.end !== cur.start) break;
+      if (prev.bytes.byteLength >= minMerged || runBytes + prev.bytes.byteLength > maxMerged) break;
+      runBytes += prev.bytes.byteLength;
+      left--;
+    }
+    while (right + 1 < parts.length) {
+      const cur = parts[right];
+      const next = parts[right + 1];
+      if (cur.end !== next.start) break;
+      if (next.bytes.byteLength >= minMerged || runBytes + next.bytes.byteLength > maxMerged) break;
+      runBytes += next.bytes.byteLength;
+      right++;
+    }
+
+    const count = right - left + 1;
+    if (count < 2 || runBytes < minMerged) {
+      return;
+    }
+
+    const merged = new Uint8Array(runBytes);
+    let offset = 0;
+    let maxUsed = 0;
+    for (let i = left; i <= right; i++) {
+      const p = parts[i];
+      merged.set(p.bytes, offset);
+      offset += p.bytes.byteLength;
+      if (p.used > maxUsed) maxUsed = p.used;
+    }
+    const combined: CachePart = {
+      start: parts[left].start,
+      end: parts[right].end,
+      bytes: merged,
+      used: maxUsed,
+    };
+    parts.splice(left, count, combined);
+    this.invalidateLayout(source);
   }
 
   private evictFor(
@@ -361,6 +463,7 @@ export class SongCache {
       const idx = owner.parts.indexOf(part);
       if (idx < 0) continue;
       owner.parts.splice(idx, 1);
+      this.invalidateLayout(owner);
       const len = part.bytes.byteLength;
       this.totalBytes -= len;
       freed += len;
@@ -402,8 +505,9 @@ export class SongCache {
     const overlapping: CachePart[] = [];
     let totalGapBytes = 0;
     if (existing) {
-      for (const part of existing.parts) {
-        if (part.end <= cursor) continue;
+      const parts = existing.parts;
+      for (let i = findFirstEndingAfter(parts, cursor); i < parts.length; i++) {
+        const part = parts[i];
         if (part.start >= end) break;
         if (part.start > cursor) {
           const slice = bytes.subarray(cursor - start, part.start - start);
@@ -430,6 +534,7 @@ export class SongCache {
 
     const source = this.getOrCreate(key);
     for (const part of overlapping) part.used = ++this.clock;
+    let lastInsertIdx = -1;
     for (const gap of gaps) {
       const len = gap.slice.byteLength;
       if (len === 0) continue;
@@ -440,10 +545,14 @@ export class SongCache {
         bytes: copy,
         used: ++this.clock,
       };
-      let idx = source.parts.length;
-      while (idx > 0 && source.parts[idx - 1].start > entry.start) idx--;
+      const idx = findFirstStartingAfter(source.parts, entry.start);
       source.parts.splice(idx, 0, entry);
+      lastInsertIdx = idx;
       this.totalBytes += len;
+    }
+    this.invalidateLayout(source);
+    if (lastInsertIdx >= 0) {
+      this.compactAround(source, lastInsertIdx);
     }
 
     this.notify(source);
@@ -465,14 +574,13 @@ export class SongCache {
     ) {
       return null;
     }
-    for (const part of source.parts) {
-      if (part.end <= offset) continue;
-      if (part.start > offset) return null;
-      part.used = ++this.clock;
-      const inner = offset - part.start;
-      return inner > 0 ? part.bytes.subarray(inner) : part.bytes;
-    }
-    return null;
+    const idx = findFirstEndingAfter(source.parts, offset);
+    if (idx >= source.parts.length) return null;
+    const part = source.parts[idx];
+    if (part.start > offset) return null;
+    part.used = ++this.clock;
+    const inner = offset - part.start;
+    return inner > 0 ? part.bytes.subarray(inner) : part.bytes;
   }
 
   /**
@@ -489,12 +597,17 @@ export class SongCache {
     ) {
       return fromOffset;
     }
+    if (fromOffset === 0 && source.prefixEndCache !== undefined) {
+      return source.prefixEndCache;
+    }
+    const parts = source.parts;
     let cursor = fromOffset;
-    for (const part of source.parts) {
-      if (part.end <= cursor) continue;
+    for (let i = findFirstEndingAfter(parts, cursor); i < parts.length; i++) {
+      const part = parts[i];
       if (part.start > cursor) break;
       cursor = part.end;
     }
+    if (fromOffset === 0) source.prefixEndCache = cursor;
     return cursor;
   }
 
@@ -513,10 +626,8 @@ export class SongCache {
     ) {
       return undefined;
     }
-    for (const part of source.parts) {
-      if (part.start > afterOffset) return part.start;
-    }
-    return undefined;
+    const idx = findFirstStartingAfter(source.parts, afterOffset);
+    return idx < source.parts.length ? source.parts[idx].start : undefined;
   }
 
   /** Merged contiguous `[start, end)` byte intervals currently cached for `(key, expectedVersion)`. */
@@ -530,6 +641,9 @@ export class SongCache {
     ) {
       return [];
     }
+    if (source.rangesCache !== undefined) {
+      return source.rangesCache.slice();
+    }
     const ranges: Array<[number, number]> = [];
     for (const part of source.parts) {
       if (part.end <= part.start) continue;
@@ -540,7 +654,8 @@ export class SongCache {
         ranges.push([part.start, part.end]);
       }
     }
-    return ranges;
+    source.rangesCache = ranges;
+    return ranges.slice();
   }
 
   /**
@@ -565,9 +680,10 @@ export class SongCache {
     }
     if (this.contiguousEnd(key, start, expectedVersion) < end) return null;
     const out = new Uint8Array(end - start);
+    const parts = source.parts;
     let cursor = start;
-    for (const part of source.parts) {
-      if (part.end <= cursor) continue;
+    for (let i = findFirstEndingAfter(parts, cursor); i < parts.length; i++) {
+      const part = parts[i];
       if (part.start > cursor) return null;
       const takeStart = cursor - part.start;
       const takeEnd = Math.min(part.end, end) - part.start;

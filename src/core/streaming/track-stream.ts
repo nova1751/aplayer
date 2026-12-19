@@ -77,8 +77,10 @@ const STARTUP_STALL_MS = 4000;
 const STREAM_STALL_MS = 12000;
 const DECODE_STALL_MS = 5000;
 const PRELOAD_BUFFER_SECONDS = 2.5;
-const HIGH_WATER_SECONDS = 6;
-const LOW_WATER_SECONDS = 2.5;
+const HIGH_WATER_SECONDS = 8;
+const LOW_WATER_SECONDS = 4;
+/** Minimum interval between non-terminal progress UI updates while chunks stream in. */
+const PROGRESS_THROTTLE_MS = 50;
 /** Largest share of the cache budget one file may occupy when downloading to the end (192 MiB on 256 MiB desktop, 48 MiB on 64 MiB mobile). */
 const FILL_CACHE_SHARE = 0.75;
 /**
@@ -226,6 +228,10 @@ export class TrackStream {
   private decoderConfigVerified = false;
   private demuxer: StreamDemuxer | null = null;
   private decoder: AudioDecoder | null = null;
+  /** Stream generation currently owned by `this.decoder` (allows safe `reset()` reuse across seeks). */
+  private decoderGen = 0;
+  private decoderError?: unknown;
+  private decoderReconfiguring = false;
   private resampler: StreamingResampler | null = null;
   private format: AudioFormat | null = null;
 
@@ -294,6 +300,9 @@ export class TrackStream {
   private hasProducedAudio = false;
   private exactDurationConfirmed = false;
   private syncedDemuxerFormat: AudioFormat | null = null;
+  private lastProgressTime = 0;
+  private lastProgressComplete = false;
+  private progressTimer?: ReturnType<typeof setTimeout>;
   private readyResolve!: () => void;
   private readyReject!: (error: unknown) => void;
   readonly ready: Promise<void>;
@@ -341,6 +350,64 @@ export class TrackStream {
 
   get isFailed(): boolean {
     return this.failed;
+  }
+
+  /** Whether enough audio ahead of the decoder is already present in local RAM or L2 disk cache. */
+  get isAheadCached(): boolean {
+    if (this.isAtEof(this.decodeOffset)) return true;
+    const aheadBytes = this.contiguousAvailableEnd(this.decodeOffset) - this.decodeOffset;
+    const minLocalBytes = Math.min(MAX_UNCACHED_AHEAD_BYTES, this.resumeAheadBytes());
+    if (aheadBytes >= minLocalBytes) return true;
+    return this.hasDiskCacheAt(this.decodeOffset);
+  }
+
+  private hasDiskCacheAt(offset: number): boolean {
+    const total = this.confirmedLength;
+    if (
+      !this.diskCache ||
+      !this.networkValidated ||
+      !this.etag ||
+      total === undefined ||
+      total <= 0 ||
+      this.acceptRanges === false
+    ) {
+      return false;
+    }
+    const canon = canonicalChunkFor(offset, total);
+    return canon !== null && this.diskCache.hasKnown(this.etag, total, canon[0], canon[1]);
+  }
+
+  private clearProgressTimer(): void {
+    if (this.progressTimer !== undefined) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = undefined;
+    }
+  }
+
+  private emitProgress(force = false): void {
+    const fmt = this.format;
+    if (!fmt || this.aborted) return;
+    const secs = this.bufferedSeconds;
+    const dur = fmt.duration ?? 0;
+    const complete = dur > 0 && secs >= dur;
+    if (!force && complete && this.lastProgressComplete) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!force && !complete && complete === this.lastProgressComplete) {
+      const elapsed = now - this.lastProgressTime;
+      if (elapsed < PROGRESS_THROTTLE_MS) {
+        if (this.progressTimer === undefined) {
+          this.progressTimer = setTimeout(() => {
+            this.progressTimer = undefined;
+            this.emitProgress(true);
+          }, PROGRESS_THROTTLE_MS - elapsed);
+        }
+        return;
+      }
+    }
+    this.clearProgressTimer();
+    this.lastProgressTime = now;
+    this.lastProgressComplete = complete;
+    this.callbacks.onProgress(secs);
   }
 
   get bufferedSeconds(): number {
@@ -646,7 +713,7 @@ export class TrackStream {
   private acquireCacheHandles(): void {
     this.cachePin = this.cache.pin(this.cacheKey, 0);
     this.cacheUnsubscribe = this.cache.subscribe(this.cacheKey, () => {
-      if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+      this.emitProgress();
       this.wakeData();
     });
   }
@@ -712,6 +779,9 @@ export class TrackStream {
     this.format = null;
     this.syncedDemuxerFormat = null;
     this.exactDurationConfirmed = false;
+    this.clearProgressTimer();
+    this.lastProgressTime = 0;
+    this.lastProgressComplete = false;
     this.resampler = null;
     this.pcmSampleRate = 0;
     this.pcmTrimEnd = 0;
@@ -995,7 +1065,7 @@ export class TrackStream {
     const gen = ++this.streamGen;
     this.pendingVersionReseek = undefined;
     this.abortDecodeController();
-    this.closeDecoder();
+    this.resetDecoder();
     this.resampler?.reset();
     this.prebuffer = [];
     this.prebufferedFrames = 0;
@@ -1043,7 +1113,14 @@ export class TrackStream {
       estLength && fmt.duration && fmt.duration > 0
         ? (estLength / fmt.duration) * (overshootSeconds + CACHED_SEEK_MIN_AHEAD_SECONDS)
         : Number.POSITIVE_INFINITY;
-    const cached = isEof || hasCompleteTail || aheadBytes >= minAheadBytes;
+    const cached =
+      isEof ||
+      hasCompleteTail ||
+      aheadBytes >= minAheadBytes ||
+      this.hasDiskCacheAt(plan.byteOffset);
+    this.clearProgressTimer();
+    this.lastProgressTime = 0;
+    this.lastProgressComplete = false;
 
     const maxReuseDistance = this.rangeReuseDistance();
     const downloadCoversGap =
@@ -1085,6 +1162,7 @@ export class TrackStream {
     if (this.aborted) return;
     this.aborted = true;
     ++this.streamGen;
+    this.clearProgressTimer();
     this.stopDownload();
     this.abortDecodeController();
     this.closeDecoder();
@@ -1121,6 +1199,19 @@ export class TrackStream {
     this.wakeData();
   }
 
+  private resetDecoder(): void {
+    if (!this.decoder) return;
+    if (this.decoder.state === 'closed') {
+      this.decoder = null;
+      return;
+    }
+    try {
+      this.decoder.reset();
+    } catch {
+      this.closeDecoder();
+    }
+  }
+
   private closeDecoder(): void {
     if (this.decoder) {
       try {
@@ -1130,6 +1221,8 @@ export class TrackStream {
       }
       this.decoder = null;
     }
+    this.decoderGen = 0;
+    this.decoderError = undefined;
   }
 
   private needsDecodeBackpressure(): boolean {
@@ -1152,8 +1245,19 @@ export class TrackStream {
     }
     if (this.pausedByUser && this.hasProducedAudio) return true;
     // Once the listener is committed, a file that fits downloads to the end so the progress bar
-    // fills and later seeks hit RAM with zero CDN round-trips.
-    if (this.shouldFill()) return false;
+    // fills and later seeks hit RAM with zero CDN round-trips. While the worklet still needs to
+    // build a healthy playback cushion, yield background filling once enough bytes sit ahead of
+    // the decoder so multi-chunk downloads / L2 disk reloads never starve playback startup.
+    if (this.shouldFill()) {
+      if (this.finished) return false;
+      const lowWaterFrames = Math.ceil(LOW_WATER_SECONDS * this.targetSampleRate);
+      if (!this.hasProducedAudio || this.callbacks.getQueuedFrames() < lowWaterFrames) {
+        const unreadBytes = this.contiguousAvailableEnd(this.decodeOffset) - this.decodeOffset;
+        const decodeReserve = Math.max(MAX_UNCACHED_AHEAD_BYTES, this.resumeAheadBytes());
+        if (unreadBytes >= decodeReserve) return true;
+      }
+      return false;
+    }
     const unreadBytes = this.contiguousAvailableEnd(this.decodeOffset) - this.decodeOffset;
     const aheadBytes = this.forwardBufferBytes();
     // Keep the whole forward buffer safe from LRU eviction, or it would be refetched.
@@ -1443,12 +1547,19 @@ export class TrackStream {
       for (;;) {
         const before = state.position;
         try {
+          if (this.shouldFill() && this.needsDownloadBackpressure()) {
+            await this.waitDownloadBackpressure(dGen, dlHandle);
+            if (this.aborted || dGen !== this.downloadGen) return;
+          }
           const diskHit = await this.tryReadDiskChunk(dGen, state, dlHandle);
           if (this.aborted || dGen !== this.downloadGen) return;
           if (diskHit) {
             if (!this.reachesKnownEnd(state.position)) {
               resumes = 0;
               await this.waitDownloadBackpressure(dGen, dlHandle);
+              if (this.aborted || dGen !== this.downloadGen) return;
+              // Yield a macrotask between L2 disk chunks so multi-chunk reloads never starve decoding.
+              await this.delay(0);
               if (this.aborted || dGen !== this.downloadGen) return;
               continue;
             }
@@ -1457,7 +1568,7 @@ export class TrackStream {
             if (state.position > 0) this.confirmedLength = state.position;
             const ver = this.expectedCacheVersion();
             this.cache.markEof(this.cacheKey, state.position, ver);
-            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+            this.emitProgress(true);
             this.wakeData();
             this.scheduleGapFill(dGen);
             return;
@@ -1490,7 +1601,7 @@ export class TrackStream {
             if (state.position > 0) this.confirmedLength = state.position;
             const ver = this.expectedCacheVersion();
             this.cache.markEof(this.cacheKey, state.position, ver);
-            if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+            this.emitProgress(true);
             this.wakeData();
             this.scheduleGapFill(dGen);
           }
@@ -1539,7 +1650,7 @@ export class TrackStream {
                 const ver = this.expectedCacheVersion();
                 this.cache.markEof(this.cacheKey, finalLength, ver);
               }
-              if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+              this.emitProgress(true);
               this.wakeData();
               return;
             }
@@ -1627,7 +1738,7 @@ export class TrackStream {
     this.downloadPosition = nextPos;
     dlHandle.position = nextPos;
     this.wakeData();
-    if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+    this.emitProgress();
     return true;
   }
 
@@ -1662,16 +1773,19 @@ export class TrackStream {
       return;
     }
     const ver = this.expectedCacheVersion();
+    const etag = this.etag;
     let cursor = fromOffset;
     while (cursor < toOffset) {
       const canon = canonicalChunkFor(cursor, total);
       if (!canon) break;
       const [cStart, cEnd] = canon;
-      if (!this.diskCache.hasKnown(this.etag, total, cStart, cEnd)) {
-        const exact = this.cache.readExactRange(this.cacheKey, cStart, cEnd, ver);
-        if (exact) {
-          void this.diskCache.put(this.etag, total, cStart, cEnd, exact);
-        }
+      if (
+        !this.diskCache.hasKnown(etag, total, cStart, cEnd) &&
+        this.cache.contiguousEnd(this.cacheKey, cStart, ver) >= cEnd
+      ) {
+        void this.diskCache.putLazy(etag, total, cStart, cEnd, () =>
+          this.cache.readExactRange(this.cacheKey, cStart, cEnd, ver),
+        );
       }
       cursor = cEnd;
     }
@@ -2072,7 +2186,7 @@ export class TrackStream {
         }
         if (!this.storeChunk(chunkOffset, chunk, dGen)) return;
         this.wakeData();
-        if (this.format) this.callbacks.onProgress(this.bufferedSeconds);
+        if (this.overflowPart) this.emitProgress();
         if (this.acceptRanges === true && !this.overflowPart) {
           // An earlier pass or a peer stream already cached what follows: close this connection
           // and continue after it instead of downloading the same bytes again.
@@ -2145,19 +2259,77 @@ export class TrackStream {
       if (this.cachePin) this.cachePin.readPos = readPos;
       let sniffBuf: Uint8Array = new Uint8Array(0);
       const calibFmt = this.format;
-      let approxCalib =
-        seekTarget?.approximate && this.container === 'flac' && calibFmt && this.demuxer
-          ? {
+      let approxCalib: {
+        targetSample: number;
+        lowByte: number;
+        lowSample: number;
+        highByte: number;
+        highSample: number;
+        probeByte: number;
+        attempts: number;
+        ramOnly: boolean;
+      } | null = null;
+      if (seekTarget && this.container === 'flac' && calibFmt && this.demuxer) {
+        if (seekTarget.approximate) {
+          approxCalib = {
+            targetSample: seekTarget.targetSample,
+            lowByte: calibFmt.dataOffset,
+            lowSample: 0,
+            highByte:
+              seekTarget.upperBound?.byteOffset ??
+              eofBound ??
+              this.estimatedLength() ??
+              seekTarget.byteOffset,
+            highSample:
+              seekTarget.upperBound?.sample ??
+              calibFmt.totalFrames ??
+              Math.round((calibFmt.duration ?? 0) * calibFmt.sampleRate),
+            probeByte: seekTarget.byteOffset,
+            attempts: 0,
+            ramOnly: false,
+          };
+        } else if (
+          seekTarget.upperBound &&
+          seekTarget.targetSample - seekTarget.streamSample > calibFmt.sampleRate * 1.5 &&
+          seekTarget.upperBound.byteOffset > seekTarget.byteOffset + 32 * 1024 &&
+          seekTarget.upperBound.sample > seekTarget.targetSample &&
+          this.contiguousAvailableEnd(seekTarget.byteOffset) >= seekTarget.upperBound.byteOffset
+        ) {
+          // Sparse SEEKTABLE / checkpoint bracket is already 100% in RAM: binary-search inside
+          // memory with zero network requests to avoid decoding & discarding many seconds of FLAC.
+          const lowByte = seekTarget.byteOffset;
+          const lowSample = seekTarget.streamSample;
+          const highByte = seekTarget.upperBound.byteOffset;
+          const highSample = seekTarget.upperBound.sample;
+          const leadSamples = Math.round(0.25 * calibFmt.sampleRate);
+          const aimSample = Math.max(lowSample, seekTarget.targetSample - leadSamples);
+          const ratio = Math.max(
+            0,
+            Math.min(1, (aimSample - lowSample) / Math.max(1, highSample - lowSample)),
+          );
+          const est = lowByte + Math.floor((highByte - lowByte) * ratio);
+          if (est > lowByte + 4096 && est < highByte && this.readCachedSlice(est) !== null) {
+            this.demuxer.resetForSeek({
+              byteOffset: est,
               targetSample: seekTarget.targetSample,
-              lowByte: calibFmt.dataOffset,
-              lowSample: 0,
-              highByte: eofBound ?? this.estimatedLength() ?? seekTarget.byteOffset,
-              highSample:
-                calibFmt.totalFrames ?? Math.round((calibFmt.duration ?? 0) * calibFmt.sampleRate),
-              probeByte: seekTarget.byteOffset,
+              streamSample: lowSample,
+            });
+            readPos = est;
+            this.decodeOffset = est;
+            if (this.cachePin) this.cachePin.readPos = est;
+            approxCalib = {
+              targetSample: seekTarget.targetSample,
+              lowByte,
+              lowSample,
+              highByte,
+              highSample,
+              probeByte: est,
               attempts: 0,
-            }
-          : null;
+              ramOnly: true,
+            };
+          }
+        }
+      }
 
       const repositionApproxProbe = (nextByte: number, lowSample: number) => {
         if (!this.demuxer || !approxCalib) return;
@@ -2249,6 +2421,12 @@ export class TrackStream {
             await this.decodePackets(probePackets, gen);
             continue;
           }
+          const inRam =
+            approxCalib.ramOnly ||
+            (approxCalib.highByte > approxCalib.lowByte &&
+              this.contiguousAvailableEnd(approxCalib.lowByte) >= approxCalib.highByte);
+          const maxAttempts = inRam ? 10 : 5;
+          const leadSeconds = inRam ? 0.25 : FLAC_SEEK_LEAD_SECONDS;
           if (
             firstSample > approxCalib.targetSample &&
             approxCalib.probeByte > approxCalib.lowByte
@@ -2256,18 +2434,19 @@ export class TrackStream {
             approxCalib.highByte = approxCalib.probeByte;
             approxCalib.highSample = firstSample;
             let nextByte: number;
-            if (approxCalib.attempts >= 5 || approxCalib.highByte - approxCalib.lowByte <= 4096) {
+            if (
+              approxCalib.attempts >= maxAttempts ||
+              approxCalib.highByte - approxCalib.lowByte <= 4096
+            ) {
               nextByte = approxCalib.lowByte;
             } else {
-              // Step back by the overshoot plus the usual lead at the average byte rate, so the
+              // Step back by the overshoot plus the lead at the average byte rate, so the
               // next probe lands just before the target instead of far back (another probe).
               const bytesPerSample =
                 (approxCalib.highByte - approxCalib.lowByte) /
                 Math.max(1, approxCalib.highSample - approxCalib.lowSample);
               const backSamples =
-                firstSample -
-                approxCalib.targetSample +
-                this.format.sampleRate * FLAC_SEEK_LEAD_SECONDS;
+                firstSample - approxCalib.targetSample + this.format.sampleRate * leadSeconds;
               const est = Math.floor(approxCalib.highByte - backSamples * bytesPerSample);
               nextByte = Math.max(approxCalib.lowByte, Math.min(approxCalib.highByte - 4096, est));
             }
@@ -2275,10 +2454,12 @@ export class TrackStream {
             continue;
           }
           const deficitSamples = approxCalib.targetSample - firstSample;
+          const maxDeficitSamples = Math.round(this.format.sampleRate * (inRam ? 0.35 : 4));
+          const minByteGap = inRam ? 16 * 1024 : 64 * 1024;
           if (
-            deficitSamples > this.format.sampleRate * 4 &&
-            approxCalib.attempts < 5 &&
-            approxCalib.highByte - approxCalib.probeByte > 64 * 1024 &&
+            deficitSamples > maxDeficitSamples &&
+            approxCalib.attempts < maxAttempts &&
+            approxCalib.highByte - approxCalib.probeByte > minByteGap &&
             approxCalib.highSample > approxCalib.targetSample
           ) {
             approxCalib.lowByte = approxCalib.probeByte;
@@ -2289,13 +2470,22 @@ export class TrackStream {
               Math.min(1, (approxCalib.targetSample - approxCalib.lowSample) / sampleSpan),
             );
             const byteSpan = approxCalib.highByte - approxCalib.lowByte;
-            const est = approxCalib.lowByte + Math.floor(byteSpan * ratio * 0.95);
-            if (est > approxCalib.lowByte + 4096 && est < approxCalib.highByte) {
+            const est = approxCalib.lowByte + Math.floor(byteSpan * ratio * (inRam ? 0.98 : 0.95));
+            if (
+              est > approxCalib.lowByte + 4096 &&
+              est < approxCalib.highByte &&
+              (!approxCalib.ramOnly || this.readCachedSlice(est) !== null)
+            ) {
               repositionApproxProbe(est, approxCalib.lowSample);
               continue;
             }
           }
-          this.trimStartRemaining = Math.max(0, deficitSamples) + this.decoderDelay;
+          const pcmScale =
+            this.pcmSampleRate > 0 && this.format.sampleRate > 0
+              ? this.pcmSampleRate / this.format.sampleRate
+              : 1;
+          this.trimStartRemaining =
+            Math.round(Math.max(0, deficitSamples) * pcmScale) + this.decoderDelay;
           approxCalib = null;
           await this.decodePackets(probePackets, gen);
           continue;
@@ -2565,12 +2755,31 @@ export class TrackStream {
       this.decoderConfigVerified = true;
     }
 
+    // Reuse an existing live AudioDecoder across seeks via reset() + configure() to avoid
+    // codec thread teardown/recreation overhead, falling back to a fresh instance on any error.
+    if (this.decoder && this.decoder.state !== 'closed') {
+      this.decoderReconfiguring = true;
+      try {
+        this.decoderError = undefined;
+        this.decoderGen = gen;
+        if (this.decoder.state === 'configured') this.decoder.reset();
+        this.decoder.configure(config);
+        if (!this.decoderError) return;
+      } catch {
+        /* Fall back to creating a fresh AudioDecoder below. */
+      } finally {
+        this.decoderReconfiguring = false;
+      }
+    }
+
     this.closeDecoder();
-    let decodeError: unknown;
+    this.decoderGen = gen;
+    this.decoderError = undefined;
     const decoder = new AudioDecoder({
       output: (audioData) => {
         try {
-          if (this.aborted || gen !== this.streamGen) return;
+          if (this.aborted || this.decoderGen !== this.streamGen) return;
+          const activeGen = this.decoderGen;
           const actualRate = audioData.sampleRate;
           if (actualRate > 0 && this.format && actualRate !== this.pcmSampleRate) {
             const baseRate = this.pcmSampleRate || this.format.sampleRate;
@@ -2589,7 +2798,7 @@ export class TrackStream {
                 Math.max(0, this.trimEndWindowFrames + incomingAtOldRate - this.pcmTrimEnd),
               );
               while (toRelease > 0 && this.trimEndWindow.length > 0) {
-                if (this.aborted || gen !== this.streamGen) return;
+                if (this.aborted || activeGen !== this.streamGen) return;
                 const head = this.trimEndWindow[0];
                 const headLen = head[0]?.length ?? 0;
                 if (headLen <= toRelease) {
@@ -2605,7 +2814,7 @@ export class TrackStream {
                   toRelease = 0;
                 }
               }
-              if (this.aborted || gen !== this.streamGen) return;
+              if (this.aborted || activeGen !== this.streamGen) return;
             }
             const preservedWindow: Float32Array[][] = [];
             let preservedFrames = 0;
@@ -2672,7 +2881,7 @@ export class TrackStream {
                 this.callbacks.onPcm(flushed, outFrames);
               }
             }
-            if (this.aborted || gen !== this.streamGen) return;
+            if (this.aborted || activeGen !== this.streamGen) return;
             this.pcmSampleRate = actualRate;
             this.trimStartRemaining = Math.round(this.trimStartRemaining * scale);
             this.pcmTrimEnd =
@@ -2690,14 +2899,15 @@ export class TrackStream {
             );
           }
           const pcm = downmixToStereo(extractAudioData(audioData));
-          this.handleDecodedPcm(pcm, gen);
+          this.handleDecodedPcm(pcm, activeGen);
         } finally {
           audioData.close();
         }
       },
       error: (err) => {
-        decodeError = err;
-        if (!this.aborted && !this.failed && gen === this.streamGen) {
+        this.decoderError = err;
+        if (this.decoderReconfiguring) return;
+        if (!this.aborted && !this.failed && this.decoderGen === this.streamGen) {
           this.failed = true;
           ++this.streamGen;
           this.cache.invalidate(this.cacheKey, this.expectedCacheVersion());
@@ -2710,7 +2920,7 @@ export class TrackStream {
       },
     });
     decoder.configure(config);
-    if (decodeError) throw decodeError;
+    if (this.decoderError) throw this.decoderError;
     this.decoder = decoder;
   }
 
@@ -2905,7 +3115,9 @@ export class TrackStream {
         this.hasProducedAudio = true;
         this.readyResolve();
       }
-      this.callbacks.onProgress(this.bufferedSeconds);
+      if (!this.lastProgressComplete && this.downloadedSeconds() === 0) {
+        this.emitProgress();
+      }
       return;
     }
 
@@ -2925,9 +3137,17 @@ export class TrackStream {
     } else {
       this.emittedToCallback = true;
       this.callbacks.onPcm(outChannels, outFrames);
+      if (
+        this.downloadWakeResolver &&
+        this.callbacks.getQueuedFrames() >= Math.ceil(LOW_WATER_SECONDS * this.targetSampleRate)
+      ) {
+        this.wakeDownload();
+      }
     }
 
-    this.callbacks.onProgress(this.bufferedSeconds);
+    if (!this.lastProgressComplete && this.downloadedSeconds() === 0) {
+      this.emitProgress();
+    }
   }
 
   private async finishStream(
@@ -3026,6 +3246,7 @@ export class TrackStream {
     }
 
     this.finished = true;
+    this.wakeDownload();
     this.closeDecoder();
     if (this.mode === 'active') {
       this.callbacks.onEnd();

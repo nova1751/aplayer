@@ -15,10 +15,16 @@ export const STREAM_WORKLET_NAME = 'aplayer-stream-processor';
 
 /** Audio queued before output starts after a reset (start, seek, manual switch). */
 export const START_BUFFER_SECONDS = 0.25;
-/** Shorter cushion when seeking within bytes already buffered in local memory. */
-export const CACHED_SEEK_BUFFER_SECONDS = 0.03;
-/** Audio queued before output resumes after the queue ran dry mid-track. */
+/**
+ * Cushion when seeking within bytes already buffered locally (RAM or L2 disk cache).
+ * Long enough to cover multiple Hi-Res FLAC frames / FIR resampler bursts so playback
+ * does not immediately underrun 30–50 ms after starting and trigger a second loading flash.
+ */
+export const CACHED_SEEK_BUFFER_SECONDS = 0.12;
+/** Audio queued before output resumes after an uncached / network mid-track underrun. */
 export const REBUFFER_SECONDS = 1;
+/** Shorter recovery cushion when an underrun occurred while audio ahead is already cached locally. */
+export const CACHED_REBUFFER_SECONDS = 0.25;
 
 export const STREAM_WORKLET_CODE = `
 const START_FRAMES = Math.ceil(${START_BUFFER_SECONDS} * sampleRate);
@@ -37,6 +43,7 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
     this.quantaSinceStatus = 0;
     // Hold output until the head track has this many frames queued (or is complete).
     this.bufferFrames = START_FRAMES;
+    this.rebufferFrames = REBUFFER_FRAMES;
     this.port.onmessage = ({ data }) => this.onMessage(data);
   }
 
@@ -98,6 +105,13 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
         this.quantaSinceStatus = 0;
         this.bufferFrames =
           typeof msg.bufferFrames === 'number' ? msg.bufferFrames : START_FRAMES;
+        this.rebufferFrames =
+          typeof msg.rebufferFrames === 'number' ? msg.rebufferFrames : REBUFFER_FRAMES;
+        break;
+      case 'rebuffer':
+        if (typeof msg.rebufferFrames === 'number') {
+          this.rebufferFrames = msg.rebufferFrames;
+        }
         break;
       case 'dropAfter': {
         const idx = this.tracks.findIndex((t) => t.id === msg.trackId);
@@ -170,8 +184,8 @@ class APlayerStreamProcessor extends AudioWorkletProcessor {
           });
           continue;
         }
-        // Ran dry mid-track: collect a larger cushion before sounding again.
-        this.bufferFrames = REBUFFER_FRAMES;
+        // Ran dry mid-track: collect a cushion sized for local cache vs network streaming.
+        this.bufferFrames = this.rebufferFrames;
         underrun = true;
         break;
       }

@@ -1296,3 +1296,227 @@ test('ChunkDiskCache persists canonical chunks, enforces LRU & TTL, reloads inde
   await failing.put(etag, total, 0, INITIAL_RANGE_BYTES, c0);
   assert.equal(await failing.get(etag, total, 0, INITIAL_RANGE_BYTES), null);
 });
+
+test('SongCache coalesces contiguous small stream chunks while preserving exact byte reads and ranges', () => {
+  const cache = new SongCache(64 * 1024 * 1024);
+  const key = 'https://example.com/hires.flac';
+  const chunkSize = 16 * 1024;
+  const count = 512; // 8 MiB arriving in 16 KiB stream reads
+  for (let i = 0; i < count; i++) {
+    const chunk = new Uint8Array(chunkSize);
+    chunk.fill(i & 0xff);
+    assert.equal(cache.put(key, i * chunkSize, chunk), true);
+  }
+  const total = count * chunkSize;
+  assert.equal(cache.bytes, total);
+  assert.equal(cache.contiguousEnd(key, 0), total);
+  assert.deepEqual(cache.getRanges(key), [[0, total]]);
+  assert.ok(
+    cache.getPartCount(key) <= 16,
+    `expected <= 16 coalesced parts, got ${cache.getPartCount(key)}`,
+  );
+
+  // Spot-check random reads and exact ranges spanning coalesced boundaries.
+  for (const idx of [0, 7, 63, 64, 255, 511]) {
+    const slice = cache.readSlice(key, idx * chunkSize + 123);
+    assert.ok(slice);
+    assert.equal(slice[0], idx & 0xff);
+  }
+  const spanning = cache.readExactRange(key, 63 * chunkSize + 100, 65 * chunkSize + 200);
+  assert.ok(spanning);
+  assert.equal(spanning[0], 63);
+  assert.equal(spanning[chunkSize - 100], 64);
+  assert.equal(spanning[2 * chunkSize - 100], 65);
+
+  // Add a disjoint tail region and confirm nextCachedStart + getRanges stay exact.
+  const tailOffset = total + 1024 * 1024;
+  cache.put(key, tailOffset, new Uint8Array(chunkSize).fill(0xab));
+  assert.equal(cache.nextCachedStart(key, total), tailOffset);
+  assert.deepEqual(cache.getRanges(key), [
+    [0, total],
+    [tailOffset, tailOffset + chunkSize],
+  ]);
+});
+
+test('ChunkDiskCache putLazy reads chunks just-in-time, deduplicates pending keys, and skips evicted reads', async () => {
+  const total = 10 * 1024 * 1024;
+  const store = new Map<string, Response>();
+  const mockCache = {
+    async match(req: RequestInfo | URL) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      return store.get(key)?.clone();
+    },
+    async put(req: RequestInfo | URL, res: Response) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      store.set(key, res.clone());
+    },
+    async delete(req: RequestInfo | URL) {
+      const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+      return store.delete(key);
+    },
+    async keys() {
+      return [...store.keys()].map((url) => ({ url }) as Request);
+    },
+  } as unknown as Cache;
+  const storage = {
+    async open() {
+      return mockCache;
+    },
+  } as unknown as CacheStorage;
+
+  const disk = new ChunkDiskCache({ maxBytes: 32 * 1024 * 1024, minFileBytes: 0, storage });
+  const etag = '"lazy-v1"';
+  const reads: number[] = [];
+
+  // Queue three canonical chunks (including a duplicate and an evicted/null chunk).
+  void disk.putLazy(etag, total, 0, INITIAL_RANGE_BYTES, () => {
+    reads.push(0);
+    return new Uint8Array(INITIAL_RANGE_BYTES).fill(0x41);
+  });
+  // Duplicate call while chunk 0 is still queued must be deduplicated.
+  void disk.putLazy(etag, total, 0, INITIAL_RANGE_BYTES, () => {
+    reads.push(999);
+    return new Uint8Array(INITIAL_RANGE_BYTES).fill(0xff);
+  });
+  void disk.putLazy(etag, total, INITIAL_RANGE_BYTES, RANGE_CHUNK_BYTES, () => {
+    reads.push(1);
+    return null; // Simulates RAM eviction before disk write executes.
+  });
+  void disk.putLazy(etag, total, RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2, () => {
+    reads.push(2);
+    return new Uint8Array(RANGE_CHUNK_BYTES).fill(0x43);
+  });
+
+  // Zero synchronous copies happened on the caller's turn.
+  assert.deepEqual(reads, []);
+
+  await disk.flush();
+  assert.deepEqual(reads, [0, 1, 2]);
+  assert.equal((await disk.get(etag, total, 0, INITIAL_RANGE_BYTES))?.[0], 0x41);
+  assert.equal(await disk.get(etag, total, INITIAL_RANGE_BYTES, RANGE_CHUNK_BYTES), null);
+  assert.equal((await disk.get(etag, total, RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES * 2))?.[0], 0x43);
+});
+
+test('AudioWorklet honors dynamic rebufferFrames on mid-track underrun', () => {
+  type WorkletProc = {
+    onMessage(msg: Record<string, unknown>): void;
+    process(inputs: unknown[], outputs: Float32Array[][]): boolean;
+  };
+  let Ctor!: new () => WorkletProc;
+  const messages: Record<string, unknown>[] = [];
+  vm.runInNewContext(STREAM_WORKLET_CODE, {
+    sampleRate: 48000,
+    currentTime: 1,
+    AudioWorkletProcessor: class {
+      port = { postMessage: (m: Record<string, unknown>) => messages.push(m) };
+    },
+    registerProcessor: (_name: string, def: new () => WorkletProc) => {
+      Ctor = def;
+    },
+  });
+  const proc = new Ctor();
+  const out = [[new Float32Array(128), new Float32Array(128)]];
+  proc.onMessage({ type: 'reset', minTrackId: 1, bufferFrames: 128, rebufferFrames: 256 });
+  proc.onMessage({ type: 'play' });
+  proc.onMessage({
+    type: 'push',
+    trackId: 1,
+    channels: [new Float32Array(128).fill(0.5), new Float32Array(128).fill(0.5)],
+    frames: 128,
+  });
+  // Play the initial 128 frames, then drain into mid-track underrun.
+  proc.process([], out);
+  proc.process([], out);
+  assert.equal(messages.at(-1)?.type, 'underrun');
+
+  // 128 frames (< 256 rebufferFrames) stays paused; another 128 frames (= 256) resumes immediately.
+  messages.length = 0;
+  proc.onMessage({
+    type: 'push',
+    trackId: 1,
+    channels: [new Float32Array(128).fill(0.25), new Float32Array(128).fill(0.25)],
+    frames: 128,
+  });
+  proc.process([], out);
+  assert.equal(
+    messages.some((m) => m.type === 'resumed'),
+    false,
+  );
+
+  proc.onMessage({
+    type: 'push',
+    trackId: 1,
+    channels: [new Float32Array(128).fill(0.25), new Float32Array(128).fill(0.25)],
+    frames: 128,
+  });
+  proc.process([], out);
+  assert.equal(
+    messages.some((m) => m.type === 'resumed'),
+    true,
+  );
+});
+
+test('FlacDemuxer builds verified frame checkpoints during decode for exact local seeks and upper bounds', () => {
+  // Build a 120-frame 8 kHz FLAC (~2.88 s, no SEEKTABLE) so checkpoints land every ~0.5 s.
+  const sampleRate = 8000;
+  const blockSize = 192;
+  const frameCount = 120;
+  const totalSamples = frameCount * blockSize;
+  const header = new Uint8Array(42);
+  header.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
+  const hv = new DataView(header.buffer, 8, 34);
+  hv.setUint16(0, blockSize, false);
+  hv.setUint16(2, blockSize, false);
+  header[8 + 10] = (sampleRate >> 12) & 0xff;
+  header[8 + 11] = (sampleRate >> 4) & 0xff;
+  header[8 + 12] = ((sampleRate & 0x0f) << 4) | (0 << 1) | ((15 >> 4) & 1);
+  header[8 + 13] = ((15 & 0x0f) << 4) | Math.floor(totalSamples / 0x100000000);
+  hv.setUint32(14, totalSamples >>> 0, false);
+
+  const frames: Uint8Array[] = [];
+  const frameOffsets: number[] = [];
+  let cursor = header.length;
+  for (let idx = 0; idx < frameCount; idx++) {
+    // bsCode=1 (192), srCode=4 (8000 Hz), 1ch (0), 16-bit (4)
+    const raw: number[] = [0xff, 0xf8, (1 << 4) | 4, (0 << 4) | (4 << 1), idx];
+    raw.push(flacCrc8(Uint8Array.from(raw), 0, raw.length));
+    const val = (idx * 17) & 0xffff;
+    raw.push(0x00, (val >> 8) & 0xff, val & 0xff);
+    const body = Uint8Array.from(raw);
+    const crc16 = flacCrc16(body, 0, body.length);
+    const full = new Uint8Array(body.length + 2);
+    full.set(body, 0);
+    full[body.length] = (crc16 >> 8) & 0xff;
+    full[body.length + 1] = crc16 & 0xff;
+    frameOffsets.push(cursor);
+    cursor += full.length;
+    frames.push(full);
+  }
+  const stream = new Uint8Array(cursor);
+  stream.set(header, 0);
+  for (let i = 0; i < frameCount; i++) stream.set(frames[i], frameOffsets[i]);
+
+  const demuxer = new FlacDemuxer(stream.byteLength);
+  // Feed only the header + first 2 frames: seeking to 2.5 s (> 2 s lead) must be approximate with file upperBound.
+  demuxer.push(stream.subarray(0, frameOffsets[2]));
+  const coldPlan = demuxer.seekPlan(2.5, stream.byteLength);
+  assert.ok(coldPlan);
+  assert.equal(coldPlan.approximate, true);
+  assert.equal(coldPlan.upperBound?.byteOffset, stream.byteLength);
+
+  // After decoding the full stream, verified checkpoints yield an exact non-approximate plan <= 0.5 s away.
+  demuxer.push(stream.subarray(frameOffsets[2]));
+  demuxer.flush();
+  const warmPlan = demuxer.seekPlan(1.75, stream.byteLength);
+  assert.ok(warmPlan);
+  assert.equal(warmPlan.approximate, undefined);
+  assert.ok(warmPlan.targetSample - warmPlan.streamSample <= sampleRate * 0.6);
+  const expectedIdx = warmPlan.streamSample / blockSize;
+  assert.ok(Number.isInteger(expectedIdx));
+  assert.equal(warmPlan.byteOffset, frameOffsets[expectedIdx]);
+  assert.ok(warmPlan.upperBound && warmPlan.upperBound.sample > warmPlan.targetSample);
+
+  demuxer.resetForSeek(warmPlan);
+  const resynced = [...demuxer.push(stream.subarray(warmPlan.byteOffset)), ...demuxer.flush()];
+  assert.equal(resynced[0]?.sampleOffset, warmPlan.streamSample);
+});

@@ -9,7 +9,9 @@ import {
   UnsupportedStreamError,
 } from './streaming/track-stream';
 import {
+  CACHED_REBUFFER_SECONDS,
   CACHED_SEEK_BUFFER_SECONDS,
+  REBUFFER_SECONDS,
   STREAM_WORKLET_CODE,
   STREAM_WORKLET_NAME,
 } from './streaming/worklet-code';
@@ -44,6 +46,8 @@ type StreamTrack = {
   pendingSeek?: number;
   /** Live FIR resampler handed off at EOF to a matching-rate successor for click-free seams. */
   handoffResampler?: StreamingResampler;
+  /** Last rebuffer threshold posted to the worklet for this track (avoids redundant messages). */
+  rebufferFrames?: number;
 };
 
 /** AudioContext.resume() did not complete; play this track through a media element instead. */
@@ -79,7 +83,7 @@ const RESUME_TIMEOUT = 3000;
 const PRELOAD_SECONDS = 30;
 const RETRY_DELAY = 500;
 /** Grace window before a playing seek exposes public `waiting` (avoids MediaSession pause flicker). */
-const SEEK_WAIT_GRACE_MS = 180;
+const SEEK_WAIT_GRACE_MS = 250;
 
 /**
  * Build an 8-second 8 kHz mono 16-bit all-zero WAV blob URL.
@@ -216,11 +220,30 @@ export class AlbumAudio extends EventTarget implements MediaClock {
     this.waitingDeferredTrackId = undefined;
   }
 
+  private rebufferFramesFor(track?: StreamTrack): number | undefined {
+    if (!this.ctx) return undefined;
+    const seconds = track?.stream?.isAheadCached ? CACHED_REBUFFER_SECONDS : REBUFFER_SECONDS;
+    return Math.ceil(seconds * this.ctx.sampleRate);
+  }
+
+  private syncWorkletRebuffer(track?: StreamTrack) {
+    if (!track || track.workletId === undefined || !this.worklet) return;
+    const frames = this.rebufferFramesFor(track);
+    if (frames === undefined || track.rebufferFrames === frames) return;
+    track.rebufferFrames = frames;
+    this.postWorklet({ type: 'rebuffer', rebufferFrames: frames });
+  }
+
   private resetWorklet(track?: StreamTrack, bufferFrames?: number, notifyStart = false) {
     const minTrackId = this.nextTrackId++;
-    if (track) track.workletId = minTrackId;
+    const rebufferFrames = track ? this.rebufferFramesFor(track) : undefined;
+    if (track) {
+      track.workletId = minTrackId;
+      track.rebufferFrames = rebufferFrames;
+    }
     const msg: Record<string, unknown> = { type: 'reset', minTrackId };
     if (bufferFrames !== undefined) msg.bufferFrames = bufferFrames;
+    if (rebufferFrames !== undefined) msg.rebufferFrames = rebufferFrames;
     if (notifyStart) msg.notifyStart = true;
     this.postWorklet(msg);
   }
@@ -825,6 +848,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
 
     if (msg.type === 'underrun') {
       if (!t || msg.trackId !== t.workletId || !this.playing) return;
+      this.syncWorkletRebuffer(t);
       t.underrun = true;
       t.playedFrames = msg.playedFrames;
       t.statusCtxTime = msg.contextTime;
@@ -989,6 +1013,7 @@ export class AlbumAudio extends EventTarget implements MediaClock {
       onProgress: (bufferedSeconds: number) => {
         if (this.current !== t) return;
         t.bufferedSeconds = bufferedSeconds;
+        this.syncWorkletRebuffer(t);
         this.emit('progress');
       },
       onEnd: () => {

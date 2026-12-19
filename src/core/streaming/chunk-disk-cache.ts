@@ -107,6 +107,7 @@ export class ChunkDiskCache {
   private disabled = false;
   private initPromise?: Promise<boolean>;
   private readonly index = new Map<string, IndexEntry>();
+  private readonly pendingKeys = new Set<string>();
   private totalBytes = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private flushTimer?: ReturnType<typeof setTimeout>;
@@ -384,6 +385,57 @@ export class ChunkDiskCache {
     return this.writeChain;
   }
 
+  /**
+   * Queue a canonical chunk for asynchronous persistence without copying bytes upfront.
+   * `readBytes` is invoked just-in-time right before writing that single chunk (one 2–4 MiB
+   * buffer in flight at a time, yielding to the event loop between chunks), avoiding synchronous
+   * full-file copies and multi-hundred-megabyte memory spikes when backfilling large tracks.
+   */
+  putLazy(
+    etag: string | undefined,
+    totalLength: number,
+    start: number,
+    end: number,
+    readBytes: () => Uint8Array | null,
+  ): Promise<void> {
+    const chunkLen = end - start;
+    if (
+      !this.isEligibleSize(totalLength) ||
+      !isStrongEtag(etag) ||
+      chunkLen <= 0 ||
+      chunkLen > this.maxBytes ||
+      !isCanonicalChunk(start, end, totalLength)
+    ) {
+      return Promise.resolve();
+    }
+    const key = makeChunkKey(etag, totalLength, start, end);
+    if (this.pendingKeys.has(key) || this.hasKnown(etag, totalLength, start, end)) {
+      return Promise.resolve();
+    }
+    this.pendingKeys.add(key);
+    this.writeChain = this.writeChain
+      .then(async () => {
+        try {
+          // Yield a macrotask so seek/decode/audio callbacks are never starved by multi-chunk backfills.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          if (!(await this.ensureReady()) || !this.cache) return;
+          const existing = this.index.get(key);
+          if (existing && (this.ttlMs <= 0 || Date.now() - existing.used <= this.ttlMs)) {
+            existing.used = Date.now();
+            this.scheduleFlush();
+            return;
+          }
+          const bytes = readBytes();
+          if (!bytes || bytes.byteLength !== chunkLen) return;
+          await this.writeEntry(key, bytes);
+        } finally {
+          this.pendingKeys.delete(key);
+        }
+      })
+      .catch(() => {});
+    return this.writeChain;
+  }
+
   private async writeEntry(key: string, bytes: Uint8Array): Promise<void> {
     if (!(await this.ensureReady()) || !this.cache) return;
     const cache = this.cache;
@@ -397,8 +449,10 @@ export class ChunkDiskCache {
     await this.pruneExpired(cache, now);
     await this.evictToFit(cache, bytes.byteLength);
 
+    const body =
+      bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : bytes.slice();
     const makeResponse = () =>
-      new Response(bytes.slice(), {
+      new Response(body, {
         headers: { 'content-type': 'application/octet-stream' },
       });
     try {

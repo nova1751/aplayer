@@ -204,6 +204,10 @@ export class FlacDemuxer implements StreamDemuxer {
   private minBlockSize = 0;
   private maxBlockSize = 0;
   private seekTable: SeekPoint[] = [];
+  /** Sorted CRC-verified frame checkpoints collected during decode for fast local seeks. */
+  private verifiedIndex: Array<{ byteOffset: number; sample: number }> = [];
+  private verifiedSpacingSamples = 0;
+  private fileCursor = 0;
   private sampleCursor = 0;
   private scanFrom = 0;
 
@@ -238,34 +242,94 @@ export class FlacDemuxer implements StreamDemuxer {
       fmt.duration ? Math.min(targetSeconds, fmt.duration) : targetSeconds,
     );
     const targetSample = Math.round(clampedSec * fmt.sampleRate);
+    const totalLen = contentLength ?? this.contentLength;
+    const totalSamples =
+      fmt.totalFrames ?? (fmt.duration ? Math.round(fmt.duration * fmt.sampleRate) : undefined);
+
+    // Pick the tightest verified lower bound <= targetSample and upper bound > targetSample
+    // across both header SEEKTABLE points and dynamically observed frame checkpoints.
+    let bestLower: { byteOffset: number; sample: number } | null = null;
+    let bestUpper: { byteOffset: number; sample: number } | null = null;
 
     if (this.seekTable.length > 0) {
-      let best: SeekPoint | null = null;
-      for (const point of this.seekTable) {
-        if (point.sampleNumber <= targetSample) best = point;
-        else break;
+      let lo = 0;
+      let hi = this.seekTable.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (this.seekTable[mid].sampleNumber <= targetSample) lo = mid + 1;
+        else hi = mid;
       }
-      if (best) {
-        return {
-          byteOffset: fmt.dataOffset + best.streamOffset,
-          targetSample,
-          streamSample: best.sampleNumber,
-        };
+      if (lo > 0) {
+        const pt = this.seekTable[lo - 1];
+        bestLower = { byteOffset: fmt.dataOffset + pt.streamOffset, sample: pt.sampleNumber };
+      }
+      if (lo < this.seekTable.length) {
+        const pt = this.seekTable[lo];
+        bestUpper = { byteOffset: fmt.dataOffset + pt.streamOffset, sample: pt.sampleNumber };
       }
     }
 
-    const totalLen = contentLength ?? this.contentLength;
-    if (totalLen && fmt.duration && fmt.duration > 0) {
-      const dataSize = Math.max(0, totalLen - fmt.dataOffset);
-      // Aim slightly early: landing a little before the target only decodes a few extra
-      // seconds, while landing past it costs another Range probe to step back.
-      const aimSec = Math.max(0, clampedSec - FLAC_SEEK_LEAD_SECONDS);
-      const byteOffset = fmt.dataOffset + Math.floor((aimSec / fmt.duration) * dataSize);
+    if (this.verifiedIndex.length > 0) {
+      let lo = 0;
+      let hi = this.verifiedIndex.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (this.verifiedIndex[mid].sample <= targetSample) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0) {
+        const cp = this.verifiedIndex[lo - 1];
+        if (!bestLower || cp.sample > bestLower.sample) bestLower = cp;
+      }
+      if (lo < this.verifiedIndex.length) {
+        const cp = this.verifiedIndex[lo];
+        if (!bestUpper || cp.sample < bestUpper.sample) bestUpper = cp;
+      }
+    }
+
+    if (!bestUpper && totalLen && totalSamples && totalSamples > targetSample) {
+      bestUpper = { byteOffset: totalLen, sample: totalSamples };
+    }
+
+    if (
+      bestLower &&
+      (this.seekTable.length > 0 || targetSample - bestLower.sample <= fmt.sampleRate * 2)
+    ) {
+      return {
+        byteOffset: bestLower.byteOffset,
+        targetSample,
+        streamSample: bestLower.sample,
+        ...(bestUpper && bestUpper.byteOffset > bestLower.byteOffset
+          ? { upperBound: bestUpper }
+          : {}),
+      };
+    }
+
+    const lowByte = bestLower ? bestLower.byteOffset : fmt.dataOffset;
+    const lowSample = bestLower ? bestLower.sample : 0;
+    const highByte = bestUpper?.byteOffset ?? totalLen;
+    const highSample = bestUpper?.sample ?? totalSamples;
+    if (highByte && highByte > lowByte && highSample && highSample > lowSample) {
+      // Aim slightly early inside the tightest known bracket: landing a little before the target
+      // avoids an extra Range probe on uncached streams while RAM seeks refine further.
+      const leadSamples = Math.round(FLAC_SEEK_LEAD_SECONDS * fmt.sampleRate);
+      const aimSample = Math.max(lowSample, targetSample - leadSamples);
+      const ratio = Math.max(0, Math.min(1, (aimSample - lowSample) / (highSample - lowSample)));
+      const byteOffset = lowByte + Math.floor(ratio * (highByte - lowByte));
       return {
         byteOffset,
         targetSample,
-        streamSample: byteOffset === fmt.dataOffset ? 0 : targetSample,
-        approximate: byteOffset > fmt.dataOffset,
+        streamSample: byteOffset === lowByte ? lowSample : targetSample,
+        approximate: byteOffset > lowByte,
+        upperBound: { byteOffset: highByte, sample: highSample },
+      };
+    }
+
+    if (bestLower) {
+      return {
+        byteOffset: bestLower.byteOffset,
+        targetSample,
+        streamSample: bestLower.sample,
       };
     }
     return null;
@@ -273,8 +337,40 @@ export class FlacDemuxer implements StreamDemuxer {
 
   resetForSeek(target: SeekTarget): void {
     this.buf = new Uint8Array(0);
+    this.fileCursor = target.byteOffset;
     this.scanFrom = 0;
     this.sampleCursor = target.streamSample;
+  }
+
+  private recordCheckpoint(byteOffset: number, sample: number): void {
+    const minSpacing = this.verifiedSpacingSamples;
+    if (minSpacing <= 0 || byteOffset < (this.format?.dataOffset ?? 0) || sample < 0) return;
+    const index = this.verifiedIndex;
+    const len = index.length;
+    if (len === 0) {
+      index.push({ byteOffset, sample });
+      return;
+    }
+    const last = index[len - 1];
+    if (sample >= last.sample) {
+      if (sample - last.sample < minSpacing) return;
+      index.push({ byteOffset, sample });
+    } else {
+      let lo = 0;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (index[mid].sample < sample) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0 && sample - index[lo - 1].sample < minSpacing) return;
+      if (lo < len && index[lo].sample - sample < minSpacing) return;
+      index.splice(lo, 0, { byteOffset, sample });
+    }
+    if (index.length >= 2048) {
+      this.verifiedIndex = index.filter((_, i) => i % 2 === 0);
+      this.verifiedSpacingSamples *= 2;
+    }
   }
 
   private parseMetadata(): boolean {
@@ -364,6 +460,8 @@ export class FlacDemuxer implements StreamDemuxer {
       byteRate: dataSize && duration ? dataSize / duration : undefined,
     };
     this.buf = this.buf.subarray(cursor);
+    this.fileCursor = cursor;
+    this.verifiedSpacingSamples = Math.max(1, Math.round(sampleRate * 0.5));
     this.headerDone = true;
     this.scanFrom = 0;
     return true;
@@ -393,6 +491,7 @@ export class FlacDemuxer implements StreamDemuxer {
           next++;
         }
         this.buf = this.buf.subarray(next);
+        this.fileCursor += next;
         this.scanFrom = 0;
         continue;
       }
@@ -433,6 +532,7 @@ export class FlacDemuxer implements StreamDemuxer {
       }
 
       if (splitPos > 0) {
+        const frameOffset = this.fileCursor;
         const frameData = this.buf.slice(0, splitPos);
         const exactSample = f0.variableBlockSize || fixedBlock;
         const sampleOffset = f0.variableBlockSize
@@ -440,6 +540,7 @@ export class FlacDemuxer implements StreamDemuxer {
           : fixedBlock
             ? f0.number * this.minBlockSize
             : this.sampleCursor;
+        if (exactSample) this.recordCheckpoint(frameOffset, sampleOffset);
         packets.push({
           data: frameData,
           timestampUs: Math.round((sampleOffset / fmt.sampleRate) * 1_000_000),
@@ -449,6 +550,7 @@ export class FlacDemuxer implements StreamDemuxer {
         });
         this.sampleCursor = sampleOffset + f0.blockSize;
         this.buf = this.buf.subarray(splitPos);
+        this.fileCursor += splitPos;
         this.scanFrom = 0;
         continue;
       }
@@ -464,6 +566,7 @@ export class FlacDemuxer implements StreamDemuxer {
               : fixedBlock
                 ? f0.number * this.minBlockSize
                 : this.sampleCursor;
+            if (exactSample) this.recordCheckpoint(this.fileCursor, sampleOffset);
             packets.push({
               data: this.buf.slice(0, end),
               timestampUs: Math.round((sampleOffset / fmt.sampleRate) * 1_000_000),
@@ -474,6 +577,7 @@ export class FlacDemuxer implements StreamDemuxer {
             this.sampleCursor = sampleOffset + f0.blockSize;
           }
         }
+        this.fileCursor += end;
         this.buf = new Uint8Array(0);
         this.scanFrom = 0;
         break;
